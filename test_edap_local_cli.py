@@ -43,6 +43,31 @@ class TestMailbox(unittest.TestCase):
         n=self.req(); p=self.root/(n+".request.json"); p.write_bytes(b"x"*(cli.MAX_BYTES+1)); self.d.poll(); self.assertFalse(cli.read_response(self.root,n)["ok"]); self.assertEqual(self.calls,[])
     def test_future(self):
         n=cli.submit(self.root,"status",now=self.now+5); self.d.poll(); self.assertFalse(cli.read_response(self.root,n)["ok"])
+    def test_oversized_numeric_fields_do_not_break_poll(self):
+        for field in ("created","expires"):
+            n=self.req("start_jump")
+            p=self.root/(n+".request.json")
+            r=json.loads(p.read_bytes())
+            r[field]=10**400
+            p.write_text(json.dumps(r))
+            self.assertEqual(self.d.poll(),1)
+            self.assertFalse(cli.read_response(self.root,n)["ok"])
+            self.assertEqual(self.calls,[])
+        good=self.req()
+        self.assertEqual(self.d.poll(),1)
+        self.assertTrue(cli.read_response(self.root,good)["ok"])
+        self.assertEqual(self.calls,["status"])
+
+    def test_bad_clock_rejected_before_dispatch(self):
+        n=self.req("start_jump")
+        self.d.clock=lambda:10**400
+        self.assertEqual(self.d.poll(),1)
+        self.assertFalse(cli.read_response(self.root,n)["ok"])
+        self.assertEqual(self.calls,[])
+        for now in (10**400, float("nan"), "bad"):
+            with self.assertRaises(cli.ProtocolError):
+                cli.submit(self.root,"status",now=now)
+
     def test_handler_exception(self):
         def fail(): raise Exception("secret")
         self.handlers["start_align"]=fail; d=cli.Dispatcher(self.root,clock=lambda:self.now,**self.handlers)

@@ -91,7 +91,12 @@ def _load(path):
 
 
 def _number(v):
-    return type(v) in (float,int) and math.isfinite(v)
+    if type(v) not in (float, int):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def validate_request(value, nonce, now):
@@ -105,7 +110,7 @@ def validate_request(value, nonce, now):
     created,expires=value["created"],value["expires"]
     if not _number(created) or not _number(expires) or not 0 < expires-created <= MAX_TTL:
         raise ProtocolError("invalid TTL")
-    if not created <= now < expires:
+    if not _number(now) or not created <= now < expires:
         raise ProtocolError("expired or future request")
     return value["command"]
 
@@ -113,7 +118,9 @@ def validate_request(value, nonce, now):
 def submit(root, command, *, now=None, ttl=TTL):
     if command not in COMMANDS: raise ProtocolError("unsupported command")
     if not _number(ttl) or not 0 < ttl <= MAX_TTL: raise ProtocolError("invalid TTL")
-    root=prepare(root); now=time.time() if now is None else now
+    now=time.time() if now is None else now
+    if not _number(now): raise ProtocolError("invalid clock")
+    root=prepare(root)
     nonce=uuid.uuid4().hex
     req={"version":1,"nonce":nonce,"command":command,"created":now,"expires":now+ttl}
     validate_request(req,nonce,now)
