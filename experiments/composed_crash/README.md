@@ -1,0 +1,8 @@
+# Composed synthetic process-crash matrix
+
+Reproduce: from the checkout root, run `python -B experiments/composed_crash/run.py`.
+The runner combines the existing dock-origin and final-observation review-only transformations in a new disposable temporary directory, using the original generators rather than maintaining duplicate source snapshots. It does not replace checkout files or invoke gameplay. All PNGs, journal events, decisions, clocks and external effects are artificial. The Python environment needs the existing OpenCV/NumPy runtime.
+
+Nine actual subprocess exits are tested: admission, PREPARED, ISSUED before capture, after simulated external effect but before callback returns, after callback returns, COMMITTED before route checkpoint, checkpoint before manifest, manifest before memory, and COMPLETE. The new OS process reads the durable ledger/checkpoint and refuses stale owner review/close, new route, constructor restart, legacy fallback and fresh synthetic restart-arm. Effect count is zero or one and any existing effect token matches the one ledger record.
+
+This is evidence of fail-closed behavior, not an automatic recovery executor. In particular ISSUED records can be indistinguishable as to whether an external effect occurred. COMMITTED receipt before route update is retained but no automatic owner restore or route resume exists, even after both durable writes. Migration requires an independently verified external attestation; the tests deliberately do not invent one. The fake effect file is a test oracle, not real-world proof or idempotency. No actual game input, current account, data or production integration.
