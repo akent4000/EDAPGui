@@ -68,9 +68,10 @@ def local_sources(directory):
     Caller must own the user's current game session. No input callback supplied.
     """
     from game_hud_diagnostic import live_frame,windows_reader
+    from jump_runtime_adapter import _stable_json
     directory=Path(directory)
     return dict(capture=live_frame,foreground_reader=windows_reader,
-                status_reader=lambda:read_json(directory/"Status.json"),
+                status_reader=lambda:_stable_json(directory/"Status.json")[0],
                 journal_reader=lambda c:read_events(directory,c,max_records=500))
 
 class ServiceRuntime:
@@ -97,8 +98,12 @@ class ServiceRuntime:
         try:w=self.foreground_reader();validate_window(w);return w
         except Exception as exc:self._block("game_foreground_unverified",terminal=self.pending is not None)
 
-    def _status(self,*,allow_balance_change=False):
+    def _status(self,*,allow_balance_change=False,allow_transient=False):
+        from jump_runtime_adapter import TransientSnapshot
         try:s=self.status_reader()
+        except TransientSnapshot:
+            if allow_transient:raise
+            self._block("status_unavailable",terminal=self.pending is not None)
         except Exception:self._block("status_unavailable",terminal=self.pending is not None)
         if not isinstance(s,dict):self._block("status_invalid",terminal=True)
         flags=s.get("Flags");dest=s.get("Destination");balance=s.get("Balance")
@@ -238,7 +243,17 @@ class ServiceRuntime:
         if self.uncertain:return self.checkpoint()
         if self.pending is None:return self.checkpoint()
         try:
-            self._sync(require_complete=False);s=self._status(allow_balance_change=True);self._window()
+            from jump_runtime_adapter import TransientSnapshot
+            self._sync(require_complete=False)
+            try:s=self._status(allow_balance_change=True,allow_transient=True)
+            except TransientSnapshot:
+                # A pending action is already issued. Observe again only;
+                # no additional input and no deadline extension.
+                self._window()
+                if not self.gate._time(self.clock()):self._block(self.gate.reason,terminal=True)
+                self.last_error="transient_snapshot_waiting"
+                return self.checkpoint()
+            self._window()
             done=self.gate.balance_observed(s["Balance"],self.clock(),docked=True,foreground=True)
             if self.gate.phase==Phase.FAILED:self._block(self.gate.reason,terminal=True)
             if done:
