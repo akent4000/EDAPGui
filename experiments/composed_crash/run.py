@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
-def main():
+def main(recovery=False):
     env = dict(os.environ, EDAP_SOURCE_ROOT=str(ROOT), EDAP_PUBLIC_SOURCE=str(ROOT),
                PYTHONDONTWRITEBYTECODE="1")
     os.environ["EDAP_SOURCE_ROOT"] = str(ROOT)
@@ -35,9 +35,15 @@ def main():
                        final / "final_observation.py",
                        Path(__file__).with_name("test_composed_crash.py")):
             shutil.copyfile(source, target / source.name)
-        return subprocess.run([sys.executable, "-B", str(target / "test_composed_crash.py"), "-v"],
+        experiment_test = target / "test_composed_crash.py"
+        if recovery:
+            recovery_dir = ROOT / "experiments" / "recovery_diagnostic"
+            env["EDAP_CRASH_WORKER"] = str(experiment_test)
+            experiment_test = recovery_dir / "test_recovery_diagnostic.py"
+        return subprocess.run([sys.executable, "-B", str(experiment_test), "-v"],
                               cwd=target, env=env, timeout=360).returncode
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
-    raise SystemExit(main())
+    if sys.argv[1:] not in ([], ["--recovery"]): raise SystemExit("usage: run.py [--recovery]")
+    raise SystemExit(main(recovery=bool(sys.argv[1:])))
