@@ -197,14 +197,15 @@ class SnapshotReader:
         batch=read_events(self.directory,baseline,max_records=self.max_transaction_records)
         if batch.capped or batch.pending_line:
             return batch,{},{}
-        status=read_json(self.directory/"Status.json")
-        cargo=read_json(self.directory/"Cargo.json")
+        from jump_runtime_adapter import _stable_json
+        status=_stable_json(self.directory/"Status.json")
+        cargo=_stable_json(self.directory/"Cargo.json")
         second=read_events(self.directory,batch.cursor,max_records=1)
         if (second.records or second.pending_line or second.capped or second.cursor!=batch.cursor
-                or cargo!=read_json(self.directory/"Cargo.json")
-                or status!=read_json(self.directory/"Status.json")):
+                or cargo!=_stable_json(self.directory/"Cargo.json")
+                or status!=_stable_json(self.directory/"Status.json")):
             return None
-        return batch,status,cargo
+        return batch,status[0],cargo[0]
 
 
 def strict_obj(value,cls):
@@ -392,5 +393,12 @@ class TradeRuntime:
                 else:
                     result=observe(task,*evidence,now,seen_events=set(ledger.seen_events))
             except Rejected as exc:
-                result=blocked(task,"read-only journal/snapshot error: "+str(exc))
+                from jump_runtime_adapter import TransientSnapshot
+                now=self.clock()
+                if isinstance(exc,TransientSnapshot) and task.prepared_at<=now<=task.deadline:
+                    # Only observation is retried, within the original durable
+                    # poll budget. The consumed submission token stays issued.
+                    result=waiting(task,"transient snapshot; gather evidence only")
+                else:
+                    result=blocked(task,"read-only journal/snapshot error: "+str(exc))
         return self.store.cas(ledger,result)
