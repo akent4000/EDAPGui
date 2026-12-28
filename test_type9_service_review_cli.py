@@ -96,6 +96,37 @@ class Tests(unittest.TestCase):
             r=self.call(action)
             self.assertTrue(r['selected_full_label'],r)
             self.assertFalse(r['authorization'])
+    def test_explicit_repair_line_keeps_final_freshness_and_context(self):
+        from nav_fixture_recognition import Text
+        self.frame=synthetic('repair')
+        def line(img):
+            return Text(FULL_LABELS['repair'] if img.shape[0]==112 else '100%',.99)
+        r=self.call('repair',ocr=FakeOCR(),repair_line=line)
+        self.assertTrue(r['selected_full_label'],r)
+        self.assertFalse(r['authorization'])
+        def slow(img):
+            self.clock+=.80
+            return line(img)
+        self.assert_block(self.call('repair',ocr=FakeOCR(),repair_line=slow),'frame_stale_after_review')
+        def change(img):
+            self.state['Balance']+=1
+            self.write_status()
+            return line(img)
+        self.assert_block(self.call('repair',ocr=FakeOCR(),repair_line=change),'status_changed')
+    def test_nonrepair_review_does_not_invoke_repair_reader(self):
+        def bad(img):self.fail('repair reader must not be used')
+        self.assertTrue(self.call('refuel',repair_line=bad)['selected_full_label'])
+        self.frame=synthetic('restock')
+        self.assertTrue(self.call('restock',repair_line=bad)['selected_full_label'])
+    def test_cli_repair_flag_rejects_other_action(self):
+        import contextlib,io
+        from type9_service_review_cli import main
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exc:
+                main(['--live','--journal-dir',str(self.root),'--graphics-dir',str(self.root),
+                      '--review-calibration',str(self.scope),'--action','refuel','--repair-line-ocr'])
+        self.assertEqual(exc.exception.code,2)
+
     def test_slow_ocr_refused_even_when_proof_valid(self):
         base=FakeOCR(FULL_LABELS['refuel'])
         def slow(img,name):

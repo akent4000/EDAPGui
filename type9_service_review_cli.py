@@ -145,7 +145,7 @@ def diagnostic(action,reason,*,age=None):
     return out
 
 def review(*,action,directory,graphics,scope_reader,capture,window_reader,ocr,
-           status_reader=None,profile_resolver=resolve_profile,mono=time.monotonic,wall=time.time):
+           status_reader=None,profile_resolver=resolve_profile,mono=time.monotonic,wall=time.time,repair_line=None):
     """One explicit review with injectable read-only adapters; no action callbacks."""
     try:
         require(action in ACTIONS,'unsupported_service')
@@ -172,7 +172,11 @@ def review(*,action,directory,graphics,scope_reader,capture,window_reader,ocr,
                 and frame.shape[2] in (3,4) and frame.dtype==np.uint8
                 and int(frame.max())-int(frame.min())>=2,'invalid_frame')
         bgr=cv2.cvtColor(frame,cv2.COLOR_BGRA2BGR) if frame.shape[2]==4 else frame
-        reviewer=Type9FullProofCandidate(profile=p0,calibrated_profile=scope.profile_id)
+        if action=='repair' and repair_line is not None:
+            from repair_only_line_adapter import RepairOnlyDiagnostic
+            reviewer=RepairOnlyDiagnostic(profile=p0,calibrated_profile=scope.profile_id,line=repair_line)
+        else:
+            reviewer=Type9FullProofCandidate(profile=p0,calibrated_profile=scope.profile_id)
         rec=reviewer(bgr,ocr)
         require(type(rec) is dict and rec.get('verified') is not True
                 and rec.get('quote_candidate') is None,'payable_or_conflicting_quote')
@@ -215,7 +219,11 @@ def main(argv=None):
     p.add_argument('--graphics-dir',type=Path,required=True)
     p.add_argument('--review-calibration',type=Path,required=True)
     p.add_argument('--action',choices=ACTIONS,required=True)
+    p.add_argument('--repair-line-ocr',action='store_true',
+                   help='explicit repair-only recognizer experiment; same final freshness limit')
     a=p.parse_args(argv)
+    if a.repair_line_ocr and a.action!='repair':
+        p.error('--repair-line-ocr requires --action repair')
     try:
         # Existing isolated OCR loader avoids importing EDlogger (which rotates
         # logs). Only known local models already installed are accepted.
@@ -233,8 +241,12 @@ def main(argv=None):
         with open(os.devnull,'w') as sink,contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
             initialize_dpi_awareness()
             ocr=standalone_ocr()
+            repair_line=None
+            if a.repair_line_ocr:
+                from trade_dialog_recognition import LocalLineOCR
+                repair_line=LocalLineOCR(model_root/'cyrillic_PP-OCRv5_mobile_rec')
             out=review(action=a.action,directory=a.journal_dir,graphics=a.graphics_dir,
-                       scope_reader=scope_reader,capture=live_frame,window_reader=windows_reader,ocr=ocr)
+                       scope_reader=scope_reader,capture=live_frame,window_reader=windows_reader,ocr=ocr,repair_line=repair_line)
     except ReviewBlocked as exc:
         out=diagnostic(a.action,str(exc))
     except Exception:

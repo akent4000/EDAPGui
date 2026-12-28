@@ -28,3 +28,11 @@ freshness budget. Timing and visual scope vary; a failed check is correct.
 Tests: `python -B -m unittest -q test_type9_service_review_cli`. Includes
 synthetic real resolver, journal mutation, clock, window, text, identity
 and DPI/mock-CLI scenarios.
+
+Explicit optional `--repair-line-ocr` (only with `--action repair`) uses a
+recognizer-only adapter after independent selected-white repair geometry.
+All label/hull/quote guards and final 1.5 s age remain, with no recognition
+fallback. Other branches retain the original detector+recognizer. Both
+cached models initialize before capture. Offline current repair median
+about 1.21 s to 0.61 s for recognition and frame proof only; whole-context
+live age remains a separate check.
