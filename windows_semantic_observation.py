@@ -3,16 +3,44 @@ from pathlib import Path
 import sys,time,math
 from dataclasses import replace
 from copy import deepcopy
+from datetime import datetime
 from windows_visual_observation import _ObservationCore,ObservationSession,BenchmarkSample
 from windows_quantity_adapter import require,DOCKED,MAIN,UNSAFE_FLAGS,UNSAFE_FLAGS2
 from trade_snapshot_adapter import quote_from_market
 from semantic_context import semantic_status,SemanticVisualMatch,_observe_semantic_pair
+
+# Narrow visual-only observation policy, not transaction state freshness.
+# A whole-second game event string and filesystem write time are measured
+# independently, not interchangeable clocks. No timestamp is altered.
+VISUAL_MTIME_NEGATIVE_TOLERANCE_SECONDS=.5
+
+def exact_event_epoch(raw):
+    try:
+        dt=datetime.fromisoformat(raw.replace('Z','+00:00'))
+        require(dt.tzinfo is not None,'visual_event_timezone_missing')
+        value=dt.timestamp()
+        require(math.isfinite(value),'visual_event_timestamp_nonfinite')
+        return value
+    except (AttributeError,TypeError,ValueError,OverflowError,OSError) as exc:
+        raise ValueError('invalid_exact_visual_event_timestamp') from exc
+
+def visual_mtime_offsets(status,cargo,status_mtime,cargo_mtime,dock_stamp,now):
+    st=exact_event_epoch(status.get('timestamp'));ct=exact_event_epoch(cargo.get('timestamp'))
+    require(0<=ct<=st and dock_stamp<=st<=now,'exact_visual_event_predock_future_or_reordered')
+    require(all(type(mt) in (float,int) and math.isfinite(mt) and mt<=now
+                for mt in (status_mtime,cargo_mtime)) and status_mtime>=dock_stamp,
+            'exact_visual_mtime_predock_or_future')
+    offsets=(status_mtime-st,cargo_mtime-ct)
+    require(all(delta>=-VISUAL_MTIME_NEGATIVE_TOLERANCE_SECONDS for delta in offsets),
+            'snapshot_mtime_predates_authentic_timestamp_beyond_visual_tolerance')
+    return offsets
 
 class _SemanticObservationCore(_ObservationCore):
     """No executable proof path; inherited attest/run/_pending refuse."""
     def __init__(self,**kwargs):
         super().__init__(**kwargs)
         self.semantic_anchor=None
+        self.semantic_mtime_offsets=None
 
     def _fresh_evidence(self):
         self._journal()
@@ -43,16 +71,29 @@ class _SemanticObservationCore(_ObservationCore):
         require(all(type(p[1]) in (int,float) and math.isfinite(p[1]) and p[1]<=now for p in second)
                 and second[0][1]>=e.market_record.time and second[2][1]>=self.dock.dock_stamp,
                 'snapshot_mtime_predates_visit_or_future')
+        # Do not let integer timestamp parsing hide a fractional future or
+        # differently ordered Market/Docked event. No Market mtime tolerance.
+        dock_epoch=exact_event_epoch(e.dock_record.data.get('timestamp'))
+        market_epoch=exact_event_epoch(e.market_record.data.get('timestamp'))
+        require(dock_epoch<=market_epoch<=now and
+                exact_event_epoch(market.get('timestamp'))==market_epoch and second[0][1]>=market_epoch,
+                'exact_market_event_or_mtime_invalid')
         quote_from_market(market,e.context,self.order.commodity,now,self.max_age)
-        sem=semantic_status(status,cargo,e.context,self.dock.dock_stamp,now)
-        require(sem.status_timestamp<=second[2][1] and sem.cargo_timestamp<=second[1][1],
-                'snapshot_mtime_predates_authentic_timestamp')
+        semantic_status(status,cargo,e.context,self.dock.dock_stamp,now)
+        offsets=visual_mtime_offsets(status,cargo,second[2][1],second[1][1],dock_epoch,now)
         # All three payloads and original mtimes must remain identical through
         # preflight and both independently sampled contexts, with unchanged
         # journal anchor and current display corroboration. No timestamp remint.
         if self.semantic_anchor is None:self.semantic_anchor=deepcopy(second)
         else:require(second==self.semantic_anchor,'stable_semantic_snapshot_changed_during_visual_benchmark')
+        self.semantic_mtime_offsets=offsets
         return e
+
+    def report_mtime_offsets(self,result):
+        if result.visual_match and self.semantic_mtime_offsets is not None:
+            st,ct=self.semantic_mtime_offsets
+            return replace(result,status_mtime_minus_event_seconds=st,cargo_mtime_minus_event_seconds=ct)
+        return result
 
 class SemanticObservationSession(ObservationSession):
     """Read-only measurement; keeps direct OCR instance across independent samples."""
@@ -76,6 +117,7 @@ class SemanticObservationSession(ObservationSession):
                 capture=lambda:counted('capture',a.capture),
                 attest=lambda rec:timed('independent_context',a.visual_context,rec),
                 clock=lambda:a._clock().wall,max_age=max_age)
+            result=a.report_mtime_offsets(result)
         except Exception as exc:
             result=SemanticVisualMatch(False,str(exc))
         return BenchmarkSample(result,time.perf_counter()-started,dict(stages),counts['capture'],

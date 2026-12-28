@@ -11,3 +11,5 @@ Run from the repository root with the usual test environment:
     python -B -m unittest test_visual_observation test_semantic_observation
 
 These are synthetic tests of separate read-only adapters. No live capture is performed by tests.
+
+Visual-only timing note: Status.json event times have whole-second representation and actual independently measured file mtimes can precede that timestamp by a small fraction of a second. One live refusal observed -0.1902 s for Status and +0.0269 s for Cargo. The reason is not independently established. The semantic display observer explicitly permits at most 0.5 s negative Status/Cargo mtime offset, reports both signed offsets, and never modifies timestamps. Exact raw event epochs must be post-dock, nonreordered and not future; raw snapshots and mtimes must remain unchanged, current Market event/mtime and freshness are not relaxed. Executable validation remains unchanged and this tolerance grants no trade proof.

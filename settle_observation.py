@@ -24,6 +24,8 @@ class SettleResult:
     registry_authority:str='unavailable_not_attested'
     trade_proof:bool=False
     full_fresh_state:bool=False
+    status_mtime_minus_event_seconds:float|None=None
+    cargo_mtime_minus_event_seconds:float|None=None
 
 @dataclass(frozen=True)
 class SettledSample:
@@ -109,7 +111,9 @@ def settle_visual(*,zero_cal,max_age=15,sleeper=time.sleep,**adapter_kwargs):
                 if same:
                     fixture_check(record.screenshot,a._clock().wall,MAX_FRAME_AGE);deadline()
                     return SettleResult(True,'two consecutive exact modal bodies; new full sample mandatory',
-                                        time.perf_counter()-perf_start,attempts,interval)
+                                        time.perf_counter()-perf_start,attempts,interval,
+                                        status_mtime_minus_event_seconds=a.semantic_mtime_offsets[0],
+                                        cargo_mtime_minus_event_seconds=a.semantic_mtime_offsets[1])
             prior=pixels;prior_record=record
         return SettleResult(False,'settle_exact_body_not_stable_in_three_frames',time.perf_counter()-perf_start,attempts)
     except Exception as exc:

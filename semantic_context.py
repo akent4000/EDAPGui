@@ -26,6 +26,8 @@ class SemanticVisualMatch(VisualMatch):
     status_age_seconds:float|None=None
     status_age_state:str='unknown_not_verified'
     full_fresh_state:bool=False
+    status_mtime_minus_event_seconds:float|None=None
+    cargo_mtime_minus_event_seconds:float|None=None
 
 def semantic_status(status,cargo,context,dock_stamp,now):
     require(type(status) is dict and type(cargo) is dict and

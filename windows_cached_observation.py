@@ -62,6 +62,7 @@ class CachedObservationSession(SemanticObservationSession):
                 capture=lambda:counted('capture',a.capture),
                 attest=lambda rec:timed('independent_context',a.visual_context,rec),
                 clock=lambda:a._clock().wall,max_age=max_age)
+            result=a.report_mtime_offsets(result)
         except Exception as exc:
             result=SemanticVisualMatch(False,str(exc))
         hits=self.cache.hits;misses=self.cache.misses;hit_roles=tuple(self.cache.hit_roles)

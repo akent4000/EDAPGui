@@ -105,6 +105,64 @@ class Tests(unittest.TestCase):
         h=self.h;self.old_status()
         os.utime(h.journal/'Status.json',(NOW-91,NOW-91))
         self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+    def test_bounded_subsecond_mtime_offset_reported_no_authority(self):
+        h=self.h;self.old_status()
+        os.utime(h.journal/'Status.json',(NOW-90-.1902,NOW-90-.1902))
+        os.utime(h.journal/'Cargo.json',(NOW-100+.0269,NOW-100+.0269))
+        r=self.run_sample()
+        self.assertTrue(r.result.visual_match,r.result.reason)
+        self.assertAlmostEqual(r.result.status_mtime_minus_event_seconds,-.1902,places=4)
+        self.assertAlmostEqual(r.result.cargo_mtime_minus_event_seconds,.0269,places=4)
+        self.assertEqual(r.result.status_timestamp,NOW-90)
+        self.assertFalse(r.result.full_fresh_state)
+    def test_negative_offset_over_tolerance_refused(self):
+        h=self.h;self.old_status()
+        os.utime(h.journal/'Status.json',(NOW-90-.501,NOW-90-.501))
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+        os.utime(h.journal/'Status.json',(NOW-90,NOW-90))
+        os.utime(h.journal/'Cargo.json',(NOW-100-.501,NOW-100-.501))
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+    def test_future_exact_fraction_and_mtime_never_tolerated(self):
+        h=self.h;self.old_status()
+        os.utime(h.journal/'Status.json',(NOW+.01,NOW+.01))
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+        status=row(NOW,'Status',Flags=DOCKED|MAIN,Flags2=0,GuiFocus=5,Cargo=0,Balance=BALANCE)
+        status['timestamp']=datetime.fromtimestamp(NOW+.2,timezone.utc).isoformat()
+        h.write(h.journal/'Status.json',status)
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+    def test_fractional_reordered_cargo_refused_even_same_second(self):
+        h=self.h;self.old_status()
+        cargo=row(NOW-90,'Cargo',Vessel='Ship',Inventory=[],Count=0)
+        cargo['timestamp']=datetime.fromtimestamp(NOW-89.8,timezone.utc).isoformat()
+        h.write(h.journal/'Cargo.json',cargo)
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+    def test_mtime_tolerance_does_not_relax_market_or_postdock(self):
+        h=self.h;self.old_status()
+        os.utime(h.journal/'Market.json',(h.market_stamp-.1,h.market_stamp-.1))
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+        os.utime(h.journal/'Market.json',(h.market_stamp,h.market_stamp))
+        h.write(h.journal/'Status.json',row(NOW-135,'Status',Flags=DOCKED|MAIN,Flags2=0,GuiFocus=5,Cargo=0,Balance=BALANCE))
+        os.utime(h.journal/'Status.json',(NOW-135-.1,NOW-135-.1))
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
+    def test_timestamp_change_inside_tolerance_refused(self):
+        h=self.h;self.old_status()
+        def hook():
+            if h.ocr_calls==1:
+                status=row(NOW-90,'Status',Flags=DOCKED|MAIN,Flags2=0,GuiFocus=5,Cargo=0,Balance=BALANCE)
+                status['timestamp']=datetime.fromtimestamp(NOW-89.9,timezone.utc).isoformat()
+                h.write(h.journal/'Status.json',status)
+                os.utime(h.journal/'Status.json',(NOW-90,NOW-90))
+        h.ocr_hook=hook
+        r=self.run_sample();self.assertFalse(r.result.visual_match)
+        self.assertIn('snapshot_changed',r.result.reason)
+    def test_fractional_future_market_event_not_hidden_by_integer_parser(self):
+        h=self.h
+        h.market_stamp=NOW;h.make_journal()
+        rows=[json.loads(line) for line in h.log.read_text().splitlines()]
+        rows[-1]['timestamp']=datetime.fromtimestamp(NOW+.2,timezone.utc).isoformat()
+        h.log.write_text(''.join(json.dumps(r)+'\n' for r in rows),encoding='utf8')
+        h.write(h.journal/'Market.json',rows[-1])
+        self.assertFalse(self.run_sample().result.visual_match);self.assertEqual(h.calls,0)
     def test_inherited_authority_paths_block(self):
         h=self.h;a=_SemanticObservationCore(**self.args(h))
         for f,args in ((a.run,()),(a.attest,(None,)),(a._pending,())):

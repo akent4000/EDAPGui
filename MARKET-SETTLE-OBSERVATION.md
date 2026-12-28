@@ -5,3 +5,5 @@ This standalone observer never issues input, authorizes a transaction, or reuses
 On previously stored game pixels with simulated OS/context/clock and actual encode/decode, five same-body pairs matched at median 0.722 s; five changed-to-stable three-frame cases matched at median 1.545 s. These are not live timings. Actual first live attempt was stopped before capture by a separate authentic filesystem timestamp discrepancy; no adjustment or transaction was made. Do not treat stability as a quantity/durable trade permit.
 
 Synthetic tests: 13/13. Run python -B -m unittest test_settle from the repository root.
+
+Follow-up: an actual non-confirming quantity change had already demonstrated a stable exact cache for five unchanged field roles, but the final body comparison correctly rejected a changing animation. The subsequent full bounded-settling live trial was not completed; the market freshness window expired in menu navigation. No execution proof is claimed. The separate visual-only timestamp handling is described in MARKET-VISUAL-OBSERVATION.md; it does not change the strict executable validator.
