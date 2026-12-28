@@ -36,49 +36,34 @@ class OCR:
         self.ap = ed_ap
         self.screen = screen
         with OCR._ocr_lock:
-            if self.ap.config['OCRMobile']:
-                self.paddleocr = PaddleOCR(
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False,
-                    enable_mkldnn=False,  # oneDNN off - it is the component that was failing
-                    text_detection_model_name="PP-OCRv5_mobile_det",
-                    text_recognition_model_name="en_PP-OCRv5_mobile_rec")  # text detection + text recognition
-            else:
-                self.paddleocr = PaddleOCR(
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False,
-                    enable_mkldnn=False)  # text detection + text recognition (oneDNN off)
+            self.paddleocr = self._create_paddleocr()
 
         # Class for text similarity metrics
         self.jarowinkler = JaroWinkler()
         self.sorensendice = SorensenDice()
         self.normalized_levenshtein = NormalizedLevenshtein()
 
+    def _create_paddleocr(self):
+        lang = self.ap.config.get("OCRLanguage", "en")
+        common = dict(
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+            enable_mkldnn=False,
+        )
+        if self.ap.config.get("OCRMobile") and lang in ("en", "ru"):
+            rec = ("cyrillic_PP-OCRv5_mobile_rec" if lang == "ru"
+                   else "en_PP-OCRv5_mobile_rec")
+            return PaddleOCR(text_detection_model_name="PP-OCRv5_mobile_det",
+                             text_recognition_model_name=rec, **common)
+        return PaddleOCR(lang=lang, ocr_version="PP-OCRv5", **common)
+
     def _reinit_paddleocr(self):
-        """ Reinitialize PaddleOCR after a failure. PaddleOCR's C++ layer can throw
-        an 'Unknown exception' which corrupts internal state. If the same instance is
-        reused, the next call will cause a hard process crash with no Python traceback.
-        Creating a fresh instance prevents this. """
+        """Re-create the same configured OCR models after a native failure."""
         with OCR._ocr_lock:
             try:
                 logger.warning("Reinitializing PaddleOCR after failure.")
-                if self.ap.config['OCRMobile']:
-                    self.paddleocr = PaddleOCR(
-                        use_doc_orientation_classify=False,
-                        use_doc_unwarping=False,
-                        use_textline_orientation=False,
-                        enable_mkldnn=False,  # oneDNN off - it is the component that was failing
-                        text_detection_model_name="PP-OCRv5_mobile_det",
-                        text_recognition_model_name="en_PP-OCRv5_mobile_rec")  # text detection + text recognition
-                else:
-                    self.paddleocr = PaddleOCR(
-                        use_doc_orientation_classify=False,
-                        use_doc_unwarping=False,
-                        use_textline_orientation=False,
-                        enable_mkldnn=False)  # text detection + text recognition (oneDNN off)
-
+                self.paddleocr = self._create_paddleocr()
             except Exception as e:
                 logger.error(f"Failed to reinitialize PaddleOCR: {e}")
 

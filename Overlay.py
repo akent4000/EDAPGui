@@ -8,6 +8,7 @@ import win32api
 import win32con
 import win32gui
 import win32ui
+import pywintypes
 from Screen_Regions import Quad, Point
 
 """
@@ -48,10 +49,14 @@ class Vector:
         self.y = y
         self.w = w
         self.h = h
+    def __eq__(self, other):
+        if not isinstance(other, Vector):
+            return NotImplemented
+        return (self.x, self.y, self.w, self.h) == (other.x, other.y, other.w, other.h)
+
     def __ne__(self, other):
-        this = self.x + self.y + self.w + self.h
-        _other = other.x + other.y + other.w + other.h
-        return this != _other
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
 
 class Overlay:
        
@@ -61,12 +66,15 @@ class Overlay:
         if elite == 1:
             self.parent = elite_dangerous_window
         
+        # Initialize shared window state before starting either worker.
         self.hWindow = None
+        self.targetRect = Vector(0, 0, 1920, 1200)
+        self.tHwnd = None
+        self._target_visible = False
+        self._closed = False
         self.overlay_thr = threading.Thread(target=self.overlay_win32_run)
         self.overlay_thr.setDaemon(False)
         self.overlay_thr.start()
-        self.targetRect = Vector(0, 0, 1920, 1200)
-        self.tHwnd = None
         self._overlay_update_thread = threading.Thread(target=self._overlay_cleanup_loop, daemon=True)
         self._overlay_update_thread.start()
 
@@ -76,10 +84,9 @@ class Overlay:
         hWndParent = None
 
         if self.parent != "":
-            self.tHwnd= win32gui.FindWindow(None, self.parent)
-            if self.tHwnd:
-                rect = win32gui.GetWindowRect(self.tHwnd)
-                self.targetRect = Vector(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1])
+            rect = self._GetTargetWindowRect()
+            if rect is not None:
+                self.targetRect = rect
 
         wndClass                = win32gui.WNDCLASS()
 
@@ -94,7 +101,9 @@ class Overlay:
 
         exStyle = win32con.WS_EX_COMPOSITED | win32con.WS_EX_LAYERED | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOPMOST | win32con.WS_EX_TRANSPARENT
 
-        style = win32con.WS_DISABLED | win32con.WS_POPUP | win32con.WS_VISIBLE
+        style = win32con.WS_DISABLED | win32con.WS_POPUP
+        if not self.parent or self.tHwnd:
+            style |= win32con.WS_VISIBLE
 
         self.hWindow = win32gui.CreateWindowEx(
             exStyle,
@@ -114,20 +123,48 @@ class Overlay:
         win32gui.SetLayeredWindowAttributes(self.hWindow, 0x00ffffff, 255, win32con.LWA_COLORKEY | win32con.LWA_ALPHA)
 
         win32gui.SetWindowPos(self.hWindow, win32con.HWND_TOPMOST, 0, 0, 0, 0,
-            win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW)
+            win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
 
-        # If a parent was specified, and we found it move our window over that window
-        if self.tHwnd != None:
-            win32gui.MoveWindow(self.hWindow, self.targetRect.x, self.targetRect.y, self.targetRect.w, self.targetRect.h, True)
+        # A missing/replaced target must not leave the overlay on the desktop.
+        self.overlay_paint()
 
 
         # Dispatch messages, this function needs to be its own task to run forever until Quit
         win32gui.PumpMessages()
 
+    @staticmethod
+    def _invalid_handle(exc):
+        return getattr(exc, 'winerror', None) == 1400 or (getattr(exc, 'args', ()) and exc.args[0] == 1400)
+
     def _GetTargetWindowRect(self):
-        rect = win32gui.GetWindowRect(self.tHwnd)
-        ret = Vector(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1])
-        return ret
+        """Resolve exact parent on stale/reused HWND; never focus it here."""
+        if not self.parent:
+            return None
+        try:
+            if not self.tHwnd or not win32gui.IsWindow(self.tHwnd) or win32gui.GetWindowText(self.tHwnd) != self.parent:
+                self.tHwnd = win32gui.FindWindow(None, self.parent) or None
+            if not self.tHwnd or not win32gui.IsWindow(self.tHwnd):
+                self.tHwnd = None
+                return None
+            if win32gui.GetWindowText(self.tHwnd) != self.parent or win32gui.IsIconic(self.tHwnd):
+                return None
+            l, t, r, b = win32gui.GetWindowRect(self.tHwnd)
+            return Vector(l, t, r-l, b-t) if r > l and b > t else None
+        except pywintypes.error as exc:
+            if not self._invalid_handle(exc):
+                raise
+            self.tHwnd = None
+            return None
+
+    def _hide_target_overlay(self):
+        if self.hWindow and win32gui.IsWindow(self.hWindow):
+            try:
+                win32gui.ShowWindow(self.hWindow, win32con.SW_HIDE)
+            except pywintypes.error as exc:
+                if not self._invalid_handle(exc):
+                    raise
+                self.hWindow = None
+        self._target_visible = False
 
     def overlay_rect(self, key, pt1, pt2, color, thick, duration: float = 3.0):
         """ Adds a rectangle overlay. Does not force a redraw.
@@ -187,15 +224,35 @@ class Overlay:
         floating_text[key] = [txt, x, y, color, duration, datetime.now()]
 
     def overlay_paint(self):
-        """ Forces a redraw of all overlays. Call after adding or removing an overlay. """
-        # if a parent was specified check to see if it moved, if so reposition our origin to new window location
-        if self.tHwnd:
-            if self.targetRect != self._GetTargetWindowRect():
-                rect = win32gui.GetWindowRect(self.tHwnd)
-                self.targetRect = Vector(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1])
-                win32gui.MoveWindow(self.hWindow, self.targetRect.x, self.targetRect.y, self.targetRect.w, self.targetRect.h, True)
-
-        win32gui.RedrawWindow(self.hWindow, None, None, win32con.RDW_INVALIDATE | win32con.RDW_ERASE) 
+        """Redraw cosmetic overlay, safely ignoring window destruction races."""
+        if self._closed or not self.hWindow or not win32gui.IsWindow(self.hWindow):
+            return False
+        if self.parent:
+            rect = self._GetTargetWindowRect()
+            if rect is None:
+                self._hide_target_overlay()
+                return False
+            try:
+                if not self._target_visible or self.targetRect != rect:
+                    win32gui.MoveWindow(self.hWindow, rect.x, rect.y, rect.w, rect.h, True)
+                    self.targetRect = rect
+                if not self._target_visible:
+                    win32gui.ShowWindow(self.hWindow, win32con.SW_SHOWNOACTIVATE)
+                    self._target_visible = True
+            except pywintypes.error as exc:
+                if not self._invalid_handle(exc):
+                    raise
+                self._hide_target_overlay()
+                return False
+        try:
+            win32gui.RedrawWindow(self.hWindow, None, None, win32con.RDW_INVALIDATE | win32con.RDW_ERASE)
+            return True
+        except pywintypes.error as exc:
+            if not self._invalid_handle(exc):
+                raise
+            self.hWindow = None
+            self._target_visible = False
+            return False
 
     def overlay_clear(self):
         """ Removes rectangle, text and floating text overlays. Does not force a redraw."""
@@ -221,12 +278,16 @@ class Overlay:
         floating_text.pop(key, None)
 
     def overlay_quit(self):
-        win32gui.PostMessage(self.hWindow, win32con.WM_CLOSE, 0, 0)
+        self._closed = True
+        if self.hWindow and win32gui.IsWindow(self.hWindow):
+            try: win32gui.PostMessage(self.hWindow, win32con.WM_CLOSE, 0, 0)
+            except pywintypes.error as exc:
+                if not self._invalid_handle(exc): raise
 
     def _overlay_cleanup_loop(self):
         """ Cleans up the overlay by removing overlays that are old from the list. """
         global lines, quadrilaterals, text, floating_text
-        while 1:
+        while not self._closed:
             # Check each list and remove items that are old
             time_now = datetime.now()
             force_redraw = False
@@ -430,6 +491,8 @@ class Overlay:
             return 0
 
         elif message == win32con.WM_DESTROY:
+            self._closed = True
+            self.hWindow = None
             #print 'Closing the window.'
             win32gui.PostQuitMessage(0)
             return 0

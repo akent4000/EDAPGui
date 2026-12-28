@@ -271,6 +271,170 @@ class APGui:
         self.gui_loaded = True
         # Send a log entry which will flush out the buffer.
         self.callback('log', 'ED Autopilot loaded successfully.')
+        # Local-only command mailbox, polled by this Tk UI thread.
+        try:
+            from edap_local_cli import Dispatcher,ROOT
+            from historical_station_bridge import HistoricalStationBridge
+            self._station_bridge=HistoricalStationBridge()
+            self._cli=Dispatcher(ROOT,status=self.cli_status,start_align=lambda:self.cli_start('align'),start_jump=lambda:self.cli_start('jump'),stop=self.cli_stop,prepare_station=self.cli_prepare_station)
+            self.root.after(150,self.cli_poll)
+        except Exception as exc:
+            self.log_msg('Local CLI not available: '+str(exc))
+
+    def cli_poll(self):
+        try:self._cli.poll()
+        except Exception as exc:logger.warning('Local CLI mailbox unavailable: %s',exc)
+        finally:self.root.after(150,self.cli_poll)
+
+    def cli_status(self):
+        import win32gui
+        from pathlib import Path
+        from trade_snapshot_adapter import read_json
+        h=win32gui.FindWindow(None,'Elite - Dangerous (CLIENT)')
+        state=read_json(Path(self.ed_ap.jn.current_log).parent/'Status.json')
+        result={'game_foreground':bool(h and win32gui.GetForegroundWindow()==h),
+                'running':bool(self.FSD_A_running or self.ed_ap.fsd_assist_enabled),
+                'other_assists':any(getattr(self,name,False) for name in ('SC_A_running','WP_A_running','RO_A_running','DSS_A_running','SWP_A_running')) or bool(getattr(self.ed_ap,'afk_combat_assist_enabled',False)),
+                'mode':getattr(self.ed_ap,'_rt_cli_mode',None),
+                'last_result':getattr(self.ed_ap,'_rt_cli_result','not_started'),
+                'flags':state.get('Flags'),'flags2':state.get('Flags2'),'gui_focus':state.get('GuiFocus'),
+                'destination':state.get('Destination'),'fuel':state.get('Fuel'),
+                'balance':state.get('Balance'),'cargo':state.get('Cargo'),
+                'system_cached':getattr(self.ed_ap.jn,'ship',{}).get('cur_star_system'),
+                'ship_cached':getattr(self.ed_ap.jn,'ship',{}).get('type'),
+                'cargo_capacity_cached':getattr(self.ed_ap.jn,'ship',{}).get('cargo_capacity')}
+        result['run_id']=getattr(self.ed_ap,'_rt_cli_run_id',None)
+        result['release_telemetry']=None
+        # Diagnostic only, and only after the actual helper is Idle. The
+        # candidate receipt must match this run, not a previous one.
+        raw=getattr(self.ed_ap,'_rt_cli_release_telemetry',None)
+        if isinstance(raw,dict) and raw.get('run_id')==result['run_id'] and not result['running'] and not result['other_assists'] and result['mode'] is None:
+            try:
+                from station_release_telemetry_candidate import finalize_idle
+                from jump_runtime_adapter import _latest_session_cursor
+                from trade_snapshot_adapter import read_events
+                import time
+                cached=getattr(self.ed_ap,'_rt_cli_release_idle',None)
+                if cached is None:
+                    directory=Path(self.ed_ap.jn.current_log).parent
+                    batch=read_events(directory,_latest_session_cursor(directory),max_records=10000)
+                    tail=read_events(directory,batch.cursor,max_records=1)
+                    idle=not (self.FSD_A_running or self.ed_ap.fsd_assist_enabled)
+                    other=any(getattr(self,name,False) for name in ('SC_A_running','WP_A_running','RO_A_running','DSS_A_running','SWP_A_running')) or bool(getattr(self.ed_ap,'afk_combat_assist_enabled',False))
+                    cached=finalize_idle(raw,batch,tail,helper_idle=idle,other_assists=other,
+                        mode=getattr(self.ed_ap,'_rt_cli_mode',None),now_mono=time.monotonic(),now_wall=time.time())
+                    self.ed_ap._rt_cli_release_idle=cached
+                result['release_telemetry']=cached
+            except Exception:
+                pass  # telemetry failure must not change CLI status/controls
+        return result
+
+    def cli_prepare_station(self):
+        from pathlib import Path
+        from game_hud_diagnostic import live_frame,windows_reader,CaptureError
+        from type6_nav_recognition import inspect
+        from trade_snapshot_adapter import Rejected
+        self._station_bridge.clear()
+        st=self.cli_status();cfg=self.ed_ap.config
+        if st['running'] or st['other_assists'] or not st['game_foreground'] or st['gui_focus']!=2:
+            return {'accepted':False,'reason':'exact_foreground_navigation_panel_required'}
+        if cfg.get('OCRLanguage')!='ru' or not cfg.get('OCRMobile'):
+            return {'accepted':False,'reason':'calibrated_Russian_mobile_OCR_required'}
+        try:
+            # Initialize OCR before capture, not inside the proof TTL.
+            ocr=self.ed_ap.ocr
+            return self._station_bridge.prepare(Path(self.ed_ap.jn.current_log).parent,st['destination'],capture=live_frame,window_reader=windows_reader,inspect=inspect,ocr=ocr)
+        except (Rejected,CaptureError,OSError,ValueError,TypeError) as exc:
+            return {'accepted':False,'reason':'historical_station_unverified: '+str(exc)}
+
+    def cli_start(self,mode):
+        from jump_validation_lab import PRE_BLOCK,UNSAFE2
+        from EDAP_data import FlagsInMainShip, FlagsSupercruise, Flags2FsdHyperdriveCharging, Flags2FsdScoActive
+        if mode not in ('align','jump'):return {'accepted':False,'reason':'unsupported_mode'}
+        st=self.cli_status();cfg=self.ed_ap.config
+        if st['running'] or st['other_assists']:return {'accepted':False,'reason':'assist_already_running'}
+        if not (cfg.get('RealtimeAlignment') and cfg.get('RealtimeAlignmentTestOnly',True) and cfg.get('RealtimeSmooth') and cfg.get('RealtimeDualAxis')) or self.ed_ap.keys.activate_window:
+            return {'accepted':False,'reason':'realtime_test_mode_not_ready'}
+        if not st['game_foreground'] or st['gui_focus']!=0:return {'accepted':False,'reason':'game_not_foreground'}
+        flags=st['flags'];flags2=st['flags2'];target=st['destination']
+        if type(flags) is not int or type(flags2) is not int or not flags&FlagsInMainShip or not isinstance(target,dict) or not isinstance(target.get('Name'),str) or not target.get('Name') or type(target.get('Body')) is not int or target['Body']<0:
+            return {'accepted':False,'reason':'not_in_main_ship_or_no_exact_target'}
+        proof=None
+        bridge=getattr(self,'_station_bridge',None)
+        if mode=='jump' or target['Body']==0:
+            if bridge is not None:bridge.clear()
+        if mode=='jump':
+            if target['Body']!=0:return {'accepted':False,'reason':'jump_requires_hyperspace_target'}
+            if flags&PRE_BLOCK or flags2&(UNSAFE2|Flags2FsdHyperdriveCharging):return {'accepted':False,'reason':'unsafe_game_state_for_jump'}
+        elif target['Body']>0:
+            if not flags&FlagsSupercruise or flags&PRE_BLOCK or flags2&(UNSAFE2|Flags2FsdHyperdriveCharging|Flags2FsdScoActive):
+                return {'accepted':False,'reason':'unsafe_game_state_for_local_station_alignment'}
+            from pathlib import Path
+            from station_align_evidence import verify_local_station_target
+            from trade_snapshot_adapter import Rejected
+            try:proof=verify_local_station_target(Path(self.ed_ap.jn.current_log).parent,target,foreground=st['game_foreground'])
+            except (Rejected,OSError,ValueError,TypeError) as exc:
+                if bridge is None or bridge.pending is None:return {'accepted':False,'reason':'local_station_unverified: '+str(exc)}
+                from game_hud_diagnostic import windows_reader,CaptureError
+                try:proof=bridge.consume(Path(self.ed_ap.jn.current_log).parent,target,window_reader=windows_reader)
+                except (Rejected,CaptureError,OSError,ValueError,TypeError) as hist_exc:return {'accepted':False,'reason':'historical_station_unverified: '+str(hist_exc)}
+            else:
+                if bridge is not None:bridge.clear()
+        self.ed_ap._rt_cli_station_proof=proof
+        import uuid
+        self.ed_ap._rt_cli_run_id=uuid.uuid4().hex  # unique run identity, not mailbox nonce
+        self.ed_ap._rt_cli_release_telemetry=None
+        self.ed_ap._rt_cli_release_idle=None
+        self.ed_ap._rt_cli_mode=mode;self.ed_ap._rt_cli_result='running'
+        try:
+            self.checkboxvar['FSD Route Assist'].set(1)
+            self.check_cb('FSD Route Assist')
+        except Exception as exc:
+            logger.warning('CLI FSD start callback failed: %s', exc)
+            # start_fsd sets engine enable before cosmetic notifications. A
+            # later notification failure must not report rejection while active.
+            if self.ed_ap.fsd_assist_enabled:
+                self.FSD_A_running = True
+                return {'accepted':True,'mode':mode,'destination':target.get('Name'),
+                        'warning':'start_notification_failed','running':True,'run_id':self.ed_ap._rt_cli_run_id}
+            if getattr(self.ed_ap,'_rt_cli_mode',None) is None and getattr(self.ed_ap,'_rt_cli_result','running') != 'running':
+                return {'accepted':True,'mode':mode,'destination':target.get('Name'),
+                        'warning':'start_completed_before_response','running':False,'last_result':self.ed_ap._rt_cli_result,'run_id':self.ed_ap._rt_cli_run_id}
+            # Failure before engine enable: restore checkbox/exclusive controls.
+            self._cli_restore_fsd_controls()
+            self.ed_ap._rt_cli_station_proof=None
+            self.ed_ap._rt_cli_mode=None;self.ed_ap._rt_cli_result='start_failed'
+            return {'accepted':False,'reason':'start_failed','running':False}
+        return {'accepted':True,'mode':mode,'destination':target.get('Name'),'run_id':self.ed_ap._rt_cli_run_id}
+
+    def _cli_restore_fsd_controls(self):
+        self.FSD_A_running=False
+        try:self.checkboxvar['FSD Route Assist'].set(0)
+        except Exception as exc:logger.warning('CLI checkbox restore failed: %s',exc)
+        for name in ('AFK Combat Assist','Supercruise Assist','Waypoint Assist','Robigo Assist','DSS Assist'):
+            try:self.lab_ck[name].config(state='active')
+            except Exception as exc:logger.warning('CLI control restore failed: %s',exc)
+
+    def cli_stop(self):
+        bridge=getattr(self,'_station_bridge',None)
+        if bridge is not None:bridge.clear()
+        if getattr(self.ed_ap,'_rt_cli_mode',None) not in ('align','jump'):
+            return {'accepted':False,'reason':'no_local_cli_assist_running'}
+        self.ed_ap._rt_cli_result='stop_requested'
+        try:
+            self.checkboxvar['FSD Route Assist'].set(0)
+            # Engine may be enabled before GUI flag is set; stop explicitly.
+            if self.ed_ap.fsd_assist_enabled and not self.FSD_A_running:
+                self.ed_ap.set_fsd_assist(False)
+            self.check_cb('FSD Route Assist')
+        except Exception as exc:
+            logger.warning('CLI FSD stop callback failed: %s',exc)
+            if self.ed_ap.fsd_assist_enabled:
+                self.ed_ap._rt_cli_result='stop_failed'
+                return {'accepted':False,'reason':'stop_failed','running':True}
+            self._cli_restore_fsd_controls()
+            return {'accepted':True,'status':'stop_requested','warning':'stop_notification_failed'}
+        return {'accepted':True,'status':'stop_requested'}
 
     def setup_hotkeys(self):
         """ Enable or disable hotkeys.
@@ -797,12 +961,21 @@ class APGui:
                 self.start_fsd()
 
             elif self.checkboxvar['FSD Route Assist'].get() == 0 and self.FSD_A_running == True:
-                self.stop_fsd()
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
+                try:
+                    self.stop_fsd()
+                except Exception as exc:
+                    # Engine stop callback may run from the worker. Once the
+                    # engine is disabled, a cosmetic voice/log/Tk notification
+                    # must not kill that worker. Genuine stop failure propagates.
+                    if self.ed_ap.fsd_assist_enabled:
+                        raise
+                    logger.warning('FSD stop notification failed: %s', exc)
+                finally:
+                    if not self.ed_ap.fsd_assist_enabled:
+                        self._cli_restore_fsd_controls()
+            # Complete only the FSD transition; unrelated cosmetic settings
+            # must not turn a successfully started command into a rejection.
+            return
 
         if field == 'Supercruise Assist':
             if self.checkboxvar['Supercruise Assist'].get() == 1 and self.SC_A_running == False:

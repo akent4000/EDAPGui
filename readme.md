@@ -1,3 +1,7 @@
+# Development fork
+
+See [fork status and offline validation](FORK-README.md) for experimental additions and limitations. The upstream README follows.
+
 See [ChangeLog](/ChangeLog.md) for latest updates.<br>
 IMPORTANT: 
 1. Read the rest of this page before requesting support. **Don't** use the Github **Issues** page. It is not monitored. Use Discord instead.

@@ -13,7 +13,13 @@ import cv2
 from EDAPColonizeEditor import read_json_file, write_json_file
 from EDFSS import EDFSS
 from EDPlayerSettings import EDPlayerSettings
-from MachineLearning import MachLearn, ModelType
+from MachineLearning import MachLearn, ModelType, RapidMachLearn
+from alignment_lab import AlignmentLab, Marker
+from alignment_lab_candidate import AlignmentLab as DualAlignmentLab
+from alignment_key_adapter import apply_pulses
+from alignment_hold_adapter import KeyLeases, LeaseWatchdog
+from smooth_alignment_candidate import SmoothAlignmentLab
+from contextlib import nullcontext
 from simple_localization import LocalizationManager
 
 from EDAP_EDMesg_Server import EDMesgServer
@@ -368,6 +374,11 @@ class EDAutopilot:
             "PlanetDepartureSCOTime": 5.0,  # SCO boost time when leaving planet in secs
             "FleetCarrierMonitorCAPIDataPath": "",  # EDMC Fleet Carrier Monitor plugin data export path
             "AutoTuneRPYRates": False,  # Enable auto-tune for RPY rates.
+            "RealtimeAlignment": False,
+            "RealtimeAlignmentTestOnly": True,
+            "RealtimeDualAxis": False,
+            "RealtimeSmooth": False,
+            "RealtimeTolerance": 1.0,
         }
         # NOTE!!! When adding a new config value above, add the same after read_config() to set
         # a default value or an error will occur reading the new value!
@@ -440,6 +451,11 @@ class EDAutopilot:
                 cnf['FleetCarrierMonitorCAPIDataPath'] = ""
             if 'AutoTuneRPYRates' not in cnf:
                 cnf['AutoTuneRPYRates'] = ""
+            cnf.setdefault("RealtimeAlignment", False)
+            cnf.setdefault("RealtimeAlignmentTestOnly", True)
+            cnf.setdefault("RealtimeDualAxis", False)
+            cnf.setdefault("RealtimeSmooth", False)
+            cnf.setdefault("RealtimeTolerance", 1.0)
             self.config = cnf
             logger.debug("read AP json:" + str(cnf))
         else:
@@ -907,7 +923,7 @@ class EDAutopilot:
         self.jn.ship_state()['interdicted'] = False  # reset flag
         return True
 
-    def get_nav_offset(self, scr_reg) -> CompassOffset | None:
+    def get_nav_offset(self, scr_reg, provider=None, frame=None) -> CompassOffset | None:
         """ Determine the x,y offset from center of the compass of the nav point.
         @return: Returns the x,y,z value as x,y in degrees (-90 to 90) and z as 1 or -1.
         {'x': x.xx, 'y': y.yy, 'z': -1.0|0.0|+1.0,'roll': r.rr, 'pit': p.pp, 'yaw': y.yy} | None
@@ -918,7 +934,17 @@ class EDAutopilot:
         """
         full_compass_image = None
         # full_compass_image = scr_reg.capture_region(self.scr, 'compass', inv_col=False)
-        full_compass_image = scr_reg.capture_region_percent(self.scr, 'compass')
+        capture_rect=scr_reg.reg['compass']['rect']
+        if frame is None:
+            full_compass_image = scr_reg.capture_region_percent(self.scr, 'compass')
+        else:
+            if provider is not None:
+                from compass_realtime_crop import expanded_compass_rect
+                capture_rect=expanded_compass_rect(capture_rect,frame.shape)
+            l,t,r,b=capture_rect
+            full_compass_image=frame[t:b,l:r]
+        if full_compass_image is None or full_compass_image.size==0:
+            return None
 
         # ML test
         max_val = 0.0
@@ -931,7 +957,7 @@ class EDAutopilot:
         b_compass_quad = Quad()
         # b_pt = [0.0, 0.0]
         full_compass_image2 = cv2.cvtColor(full_compass_image, cv2.COLOR_BGRA2BGR)
-        ml_res = self.mach_learn.model_predict(ModelType.Compass, full_compass_image2, '')
+        ml_res = (provider or self.mach_learn).model_predict(ModelType.Compass, full_compass_image2, '')
         if ml_res and len(ml_res) > 0:
             for ml in ml_res:
                 if ml.class_name == 'compass':
@@ -973,7 +999,7 @@ class EDAutopilot:
         # get wid/hgt of templates
         # c_left = scr_reg.reg['compass']['rect'][0]
         # c_top = scr_reg.reg['compass']['rect'][1]
-        compass_region = Quad.from_rect(scr_reg.reg['compass']['rect'])
+        compass_region = Quad.from_rect(capture_rect)
         # wid = scr_reg.templates.template['navpoint']['width']
         # hgt = scr_reg.templates.template['navpoint']['height']
 
@@ -1001,6 +1027,19 @@ class EDAutopilot:
         #     final_z_pct = -1.0  # Behind
         #     n_pt = n_maxLoc_beh
 
+        # Reject degenerate or unrelated detections before dividing.
+        if provider is not None:
+            # A clipped rim shifts its inferred center and produces a false angle.
+            hh,ww=full_compass_image.shape[:2]
+            if compass_quad.left<1 or compass_quad.top<1 or compass_quad.right>ww-1 or compass_quad.bottom>hh-1:
+                return None
+            if compass_quad.width <= n_compass_quad.width or compass_quad.height <= n_compass_quad.height:
+                return None
+            cx=n_compass_quad.left+n_compass_quad.width/2
+            cy=n_compass_quad.top+n_compass_quad.height/2
+            mx=compass_quad.width*.05;my=compass_quad.height*.05
+            if not (compass_quad.left-mx <= cx <= compass_quad.left+compass_quad.width+mx and compass_quad.top-my <= cy <= compass_quad.top+compass_quad.height+my):
+                return None
         # Continue calc
         final_x_pct = 2*(((n_compass_quad.left-compass_quad.left) / (compass_quad.width - n_compass_quad.width)) - 0.5)  # X as percent (-1.0 to 1.0, 0.0 in the center)
         # final_x_pct = final_x_pct - self._nav_cor_x
@@ -1046,8 +1085,14 @@ class EDAutopilot:
             else:
                 final_yaw_deg = degrees(math.acos(yaw_pct)) - 270  # X in deg (-90.0 to 90.0, 0.0 in the center)
 
+        if provider is not None:
+            # A continuous radial error avoids both axes saturating at 90 degrees on the rim.
+            from compass_geometry import compass_error
+            final_pit_deg, final_yaw_deg = compass_error(final_x_pct, final_y_pct, final_z_pct < 0)
+
         result = {'x': round(final_x_pct, 4), 'y': round(final_y_pct, 4), 'z': round(final_z_pct, 2),
-                  'roll': round(final_roll_deg, 2), 'pit': round(final_pit_deg, 2), 'yaw': round(final_yaw_deg, 2)}
+                  'roll': round(final_roll_deg, 2), 'pit': round(final_pit_deg, 2), 'yaw': round(final_yaw_deg, 2),
+                  'confidence': min(max_val, max(n_max_val, b_max_val))}
 
         # Draw box around region
         if self.debug_overlay:
@@ -1094,7 +1139,7 @@ class EDAutopilot:
 
         return result
 
-    def get_target_offset(self, scr_reg, disable_auto_cal: bool = False) -> TargetOffset | None:
+    def get_target_offset(self, scr_reg, disable_auto_cal: bool = False, provider=None, frame=None) -> TargetOffset | None:
         """ Determine how far off we are from the target being in the middle of the screen
         (in this case the specified region).
         @return: {'roll': r.rr, 'pit': p.pp, 'yaw': y.yy, 'occ': True|False}, where all are in degrees
@@ -1112,7 +1157,13 @@ class EDAutopilot:
         #     self.overlay.overlay_paint()
 
         # dst_image_unfiltered = scr_reg.capture_region(self.scr, 'target', inv_col=False)
-        dst_image_unfiltered = scr_reg.capture_region_percent(self.scr, 'target')
+        if frame is None:
+            dst_image_unfiltered = scr_reg.capture_region_percent(self.scr, 'target')
+        else:
+            l,t,r,b=scr_reg.reg['target']['rect']
+            dst_image_unfiltered=frame[t:b,l:r]
+        if dst_image_unfiltered is None or dst_image_unfiltered.size==0:
+            return None
 
         # ML test
         max_val = 0.0
@@ -1123,7 +1174,7 @@ class EDAutopilot:
         pt_occ = [0.0, 0.0]
         target_occ_quad = Quad()
         target_image2 = cv2.cvtColor(dst_image_unfiltered, cv2.COLOR_BGRA2BGR)
-        ml_res = self.mach_learn.model_predict(ModelType.Target, target_image2, '')
+        ml_res = (provider or self.mach_learn).model_predict(ModelType.Target, target_image2, '')
         if ml_res and len(ml_res) > 0:
             for ml in ml_res:
                 if ml.class_name == 'target':
@@ -1167,6 +1218,8 @@ class EDAutopilot:
         # height = scr_reg.templates.template['target']['height']
 
         target_x_max = self.scr.screen_width - tar_quad.width
+        if target_x_max<=0 or self.scr.screen_height-tar_quad.height<=0:
+            return None
         target_y_max = self.scr.screen_height - tar_quad.height
 
         # X as percent (-1.0 to 1.0, 0.0 in the center)
@@ -1179,6 +1232,12 @@ class EDAutopilot:
 
         final_yaw_deg = final_x_pct / 100 * (self.hor_fov / 2)  # X in deg (-90.0 to 90.0, 0.0 in the center)
         final_pit_deg = final_y_pct / 100 * (self.ver_fov / 2)  # Y in deg (-90.0 to 90.0, 0.0 in the center)
+        if provider is not None:
+            # Perspective projection using target center rather than bbox edges.
+            x=2*(target_region.left+tar_quad.left+tar_quad.width/2)/self.scr.screen_width-1
+            y=1-2*(target_region.top+tar_quad.top+tar_quad.height/2)/self.scr.screen_height
+            v=tan(radians(self.ver_fov/2)); h=v*self.scr.aspect_ratio
+            final_yaw_deg=degrees(atan(x*h)); final_pit_deg=degrees(atan(y*v))
 
         # Calc angle in degrees starting at 0 deg at 12 o'clock and increasing clockwise
         # so 3 o'clock is +90° and 9 o'clock is -90°.
@@ -1225,7 +1284,7 @@ class EDAutopilot:
         # Added max_val ==0 as ML gives any match > 0
         # if max_val == 0 and max_val < scr_reg.target_thresh and maxVal_occ < scr_reg.target_occluded_thresh:
         if max_val > 0.0 or maxVal_occ > 0.0:
-            result = {'roll': round(final_roll_deg, 2), 'pit': round(final_pit_deg, 2), 'yaw': round(final_yaw_deg, 2), 'occ': occluded}
+            result = {'roll': round(final_roll_deg, 2), 'pit': round(final_pit_deg, 2), 'yaw': round(final_yaw_deg, 2), 'occ': occluded, 'confidence': max(max_val, maxVal_occ)}
         else:
             if self.debug_images:
                 f = get_timestamped_filename('[get_target_offset] no_target_match', '', 'png')
@@ -1756,9 +1815,397 @@ class EDAutopilot:
             return True
         return False
 
+    def realtime_align(self, scr_reg) -> bool:
+        """Bound the game-HUD alignment attempt; never start the FSD itself."""
+        def clear_type9_gate():
+            state=getattr(getattr(self,'_rt_models',None),'__dict__',None)
+            if isinstance(state,dict) and '_type9_sc_candidate_enabled' in state:
+                state['_type9_sc_candidate_enabled']=False
+        clear_type9_gate()
+        import win32gui
+        import time as clock
+        from concurrent.futures import ThreadPoolExecutor
+        from EDAP_data import (FlagsDocked, FlagsLanded, FlagsFsdCharging, FlagsFsdJump,
+                               FlagsIsInDanger, FlagsBeingInterdicted, FlagsOverHeating,
+                               FlagsFlightAssistOff, FlagsInMainShip)
+        h=win32gui.FindWindow(None, 'Elite - Dangerous (CLIENT)')
+        def identity():
+            data=self.status.get_cleaned_data()
+            return (data.get('Destination_System'), data.get('Destination_Body'),data.get('Destination_Name'))
+        original=identity()
+        self._rt_last_alignment=None
+        self._rt_native_sca_handoff=False
+        station_guard_failure=None
+        release_probe=None  # telemetry only; never permits input
+        local_station=type(original[1]) is int and original[1]>0
+        local_proof=None;local_directory=None
+        if local_station:
+            if getattr(self,'_rt_cli_mode',None)!='align' or not self.config.get('RealtimeAlignment') or not self.config.get('RealtimeAlignmentTestOnly',True):
+                self.ap_ckb('log','Local station alignment requires explicit test-only CLI align')
+                return False
+            from pathlib import Path
+            from station_align_evidence import verify_local_station_target, station_status_state, station_handoff_probe
+            from trade_snapshot_adapter import Rejected
+            local_directory=Path(self.jn.current_log).parent
+            selected={'System':original[0],'Body':original[1],'Name':original[2]}
+            prior=getattr(self,'_rt_cli_station_proof',None)
+            if prior is None or prior.identity!=original:
+                self.ap_ckb('log','Local station alignment: CLI journal proof missing or changed')
+                return False
+            from historical_station_evidence import HistoricalStationProof,revalidate_historical_station_target
+            try:
+                fg=win32gui.GetForegroundWindow()
+                if isinstance(prior,HistoricalStationProof):
+                    local_proof=revalidate_historical_station_target(local_directory,selected,prior,foreground=bool(h and fg==h),game_hwnd=h,foreground_hwnd=fg)
+                else:local_proof=verify_local_station_target(local_directory,selected,foreground=bool(h and fg==h))
+            except (Rejected,OSError,ValueError,TypeError) as exc:
+                self.ap_ckb('log','Local station alignment unverified: '+str(exc))
+                return False
+            if local_proof!=prior:
+                self.ap_ckb('log','Local station journal proof changed before execution')
+                return False
+        blocked=FlagsDocked|FlagsLanded|FlagsFsdCharging|FlagsFsdJump|FlagsIsInDanger|FlagsBeingInterdicted|FlagsOverHeating|FlagsFlightAssistOff
+        def local_active():
+            return bool(h and win32gui.GetForegroundWindow()==h and self.fsd_assist_enabled and getattr(self,'_rt_cli_mode',None)=='align' and self.config.get('RealtimeAlignmentTestOnly',True))
+        def finish_station(reason,leases=None,verified_alignment=False):
+            nonlocal release_probe
+            # This path only reads after the steering lease is closed. No
+            # reacquire, throttle command, SCA toggle, or blind steering.
+            if not local_station:return False
+            if leases is not None:leases.close()
+            # A torn Status during the final lease can precede native SCA activation
+            # by several seconds. Only post-release observation is permitted.
+            delayed=leases is not None and (verified_alignment or (station_guard_failure is not None and station_guard_failure.kind=='transient'))
+            probe_started=clock.monotonic()
+            result=station_handoff_probe(local_directory,local_proof,foreground=local_active,
+                                         max_wait=4.0 if delayed else .25,await_activation=delayed)
+            if delayed:
+                release_probe={'reason':station_guard_failure.reason if station_guard_failure is not None else reason,
+                               'kind':result.kind,'detail':result.reason,'elapsed':clock.monotonic()-probe_started}
+            if result.kind=='native_sca_handoff' and local_active():
+                self._rt_native_sca_handoff=True
+                self.ap_ckb('log','Local station: native_sca_handoff (exact target; steering released)')
+                return True
+            if verified_alignment and result.kind=='align' and local_active():return True
+            prior_reason=station_guard_failure.reason if station_guard_failure is not None else reason
+            self.ap_ckb('log',f'Local station alignment stopped: {prior_reason}; after release: {result.kind} {result.reason}; no automatic retry')
+            return False
+        def context_ok():
+            nonlocal station_guard_failure
+            if not h or win32gui.GetForegroundWindow()!=h or not self.fsd_assist_enabled:
+                return False
+            if local_station:
+                state=station_status_state(local_directory,local_proof,foreground=local_active())
+                if state.kind!='align':
+                    station_guard_failure=state
+                    return False
+                # Local guard already validated the fresh exact target and every
+                # required flag in one raw snapshot; avoid a second cached-racy
+                # parser read while the key watchdog owns leases.
+                return True
+            data=self.status.get_cleaned_data()
+            flags=data.get('Flags',0)
+            return bool(flags & FlagsInMainShip) and not flags & blocked and data.get('GuiFocus')==0 and identity()==original and bool(original[2])
+        if not context_ok():
+            self.ap_ckb('log','Realtime alignment: unsuitable game state')
+            return finish_station('pre-throttle guard') if local_station else False
+        self.set_throttle_0()
+        if not context_ok():
+            return finish_station('post-zero-throttle guard') if local_station else False
+        if not hasattr(self,'_rt_models'):
+            self._rt_models=RapidMachLearn()
+        smooth=self.config.get("RealtimeSmooth",False)
+        dual=self.config.get("RealtimeDualAxis",False)
+        tolerance=float(self.config.get("RealtimeTolerance",1.0))
+        profile=None; loaded_calibration=None; prior_rates=None; aligned=False
+        if smooth:
+            from alignment_calibration_store import profile_key, load_calibration, save_calibration
+            from pathlib import Path
+            jn=getattr(self,'jn',None)
+            if jn is not None:
+                ship=jn.ship_state(); status=self.status.get_cleaned_data()
+                profile=profile_key(ship,status)
+                prior_rates={}
+                # Prefer the game's configured per-ship zero-throttle curve;
+                # if unavailable, use EDAP's existing per-ship pitch/yaw defaults.
+                curves=getattr(self,'current_ship_cfg',None) or {}
+                mode='SCSpeed0' if status.get('Flags',0)&16 else 'Speed0'
+                for axis,attribute in (('pitch','pitchrate'),('yaw','yawrate')):
+                    axis_curve=curves.get(mode,{}).get(axis.title()+'Rate',{})
+                    value=axis_curve.get('30.0',getattr(self,attribute,None))
+                    if isinstance(value,(int,float)) and math.isfinite(value) and 1<=value<=100:
+                        prior_rates[axis]=float(value)
+                if profile:
+                    cache_path=Path(__file__).resolve().parent/'configs'/'alignment-calibration.json'
+                    loaded_calibration=load_calibration(cache_path,profile)
+                    self.ap_ckb('log',f'Realtime calibration: {"learned profile" if loaded_calibration else "ship defaults"}; prior={prior_rates}')
+        planner=SmoothAlignmentLab(max_bad_frames=12,enter=tolerance,exit=tolerance*.65,calibration=loaded_calibration,prior_rates=prior_rates) if smooth else (DualAlignmentLab if dual else AlignmentLab)(max_bad_frames=12)
+        leased=KeyLeases(self.keys,context_ok if local_station else lambda: bool(h and win32gui.GetForegroundWindow()==h and self.fsd_assist_enabled)) if smooth else None
+        manager=LeaseWatchdog(leased) if smooth else nullcontext()
+        self.ap_ckb('log','Realtime alignment start (bounded pulses)')
+        deadline=clock.monotonic()+70
+        # Both ONNX sessions use the identical immutable captured frame. They
+        # are independent and can run concurrently in the normal non-debug mode.
+        parallel=bool(smooth and getattr(self._rt_models,'sessions',None) and not getattr(self,'debug_overlay',False) and not getattr(self,'debug_images',False))
+        work=ThreadPoolExecutor(max_workers=2,thread_name_prefix='edap-hud') if parallel else nullcontext(None)
+        # Exact client-only crop, not a desktop/monitor fallback; keep the
+        # whole-coordinate canvas expected by the existing geometry methods.
+        region_mode=parallel
+        capture_manager=nullcontext(None)
+        need_target=False
+        type9_sc_candidate=False
+        if region_mode:
+            import mss
+            import numpy as np
+            from game_hud_diagnostic import windows_reader,CaptureError
+            from compass_realtime_crop import expanded_compass_rect
+            from realtime_region_capture import capture_canvas,rectangle_union,target_outside_influence
+            shape=(int(self.scr.screen_height),int(self.scr.screen_width))
+            origin=(int(self.scr.screen_left),int(self.scr.screen_top))
+            compass_rect=tuple(expanded_compass_rect(scr_reg.reg['compass']['rect'],(*shape,4)))
+            target_rect=tuple(int(x) for x in scr_reg.reg['target']['rect'])
+            union=rectangle_union(compass_rect,target_rect)
+            capture_manager=mss.mss()
+            # A different ship or cockpit must not inherit the previous ring.
+            # Same verified motion/layout identity may retain *ROI only* as
+            # a search hint; marker and ring still require same-frame proof.
+            hud_id=None
+            try:
+                from live_hud_profile import resolve_profile
+                from pathlib import Path
+                graphics=Path.home()/'AppData'/'Local'/'Frontier Developments'/'Elite Dangerous'/'Options'/'Graphics'
+                hud_id=resolve_profile(Path(self.jn.current_log).parent,graphics,shape)
+            except Exception as exc:
+                logger.debug(f'No additional calibrated HUD detector enabled: {exc}')
+            key=(profile,hud_id,shape,origin,compass_rect,target_rect,self.ver_fov)
+            if profile is None or getattr(self._rt_models,'_rt_profile_key',None)!=key:
+                if hasattr(self._rt_models,'_compass_roi'):del self._rt_models._compass_roi
+            self._rt_models._rt_profile_key=key
+            self._rt_models._hud_profile_id=hud_id
+            self._rt_models._hud_crop_rect=compass_rect
+            # Never use the current Type9 recovery for normal-flight jumps.
+            # Local station context_ok proves strict fresh exact-target SC.
+            from type9_current_verified_ring_candidate import TYPE9_CURRENT_PROFILE,TYPE9_COMPASS_CROP
+            type9_sc_candidate=bool(local_station and hud_id==TYPE9_CURRENT_PROFILE
+                                    and compass_rect==TYPE9_COMPASS_CROP)
+            logger.debug(f'Realtime HUD calibrated profile: {hud_id}')
+        count=0
+        try:
+            with manager,work as pool,capture_manager as stream:
+                while clock.monotonic()<deadline and context_ok():
+                    start=clock.monotonic();count+=1
+                    # The while condition just revalidated the station SC context.
+                    if type9_sc_candidate:
+                        state=getattr(self._rt_models,'__dict__',None)
+                        if isinstance(state,dict):
+                            state['_type9_sc_candidate_enabled']=True
+                    target_captured=True
+                    if region_mode:
+                        target_captured=need_target
+                        requested=union if target_captured else compass_rect
+                        try:
+                            frame,start=capture_canvas(windows_reader,lambda box:np.array(stream.grab(box)),
+                                hwnd=h,shape=shape,origin=origin,rect=requested)
+                        except CaptureError as exc:
+                            self.ap_ckb('log','Realtime HUD capture rejected: '+str(exc))
+                            return finish_station('capture guard rejected',leased) if local_station else False
+                    else:
+                        frame=self.scr.get_screen_full()
+                    captured=clock.monotonic()
+                    nav=None;target=None;nav_ms=target_ms=0.
+                    if frame is not None and frame.size:
+                        def timed(fn,*args,**kwargs):
+                            tick=clock.monotonic();result=fn(*args,**kwargs)
+                            return result,(clock.monotonic()-tick)*1000
+                        if pool is not None and target_captured:
+                            nf=pool.submit(timed,self.get_nav_offset,scr_reg,provider=self._rt_models,frame=frame)
+                            tf=pool.submit(timed,self.get_target_offset,scr_reg,True,provider=self._rt_models,frame=frame)
+                            nav,nav_ms=nf.result();candidate,target_ms=tf.result()
+                            target=candidate if nav and nav['z']>0 else None
+                        else:
+                            nav,nav_ms=timed(self.get_nav_offset,scr_reg,provider=self._rt_models,frame=frame)
+                            if target_captured and nav and nav['z']>0:
+                                target,target_ms=timed(self.get_target_offset,scr_reg,True,provider=self._rt_models,frame=frame)
+                    if region_mode:
+                        # Only skip target if current compass geometry proves
+                        # that no target within its crop can affect the decision.
+                        # If this frame omitted a needed target, release keys
+                        # immediately and get one fresh paired frame; never
+                        # fabricate or reuse target evidence.
+                        far=target_outside_influence(nav,target_rect,shape[1],shape[0],self.ver_fov,self.scr.aspect_ratio)
+                        # No target can influence a missing compass observation.
+                        # Keep the next capture narrow and enter the ordinary
+                        # invalid-frame planner path (including its age/bad limit).
+                        need_target=nav is not None and not far
+                        if not target_captured and need_target:
+                            d=planner.hold_for_target(clock.monotonic())
+                            if not leased.update([]) or d.status=='abort':
+                                return finish_station('target ROI changed',leased) if local_station else False
+                            self.ap_ckb('log',f'Realtime HUD: target region required, compass={nav}, capture_ms={(captured-start)*1000:.1f}, nav_ms={nav_ms:.1f}')
+                            continue
+                    if count<=3 or clock.monotonic()-start>.25 or nav is None:
+                        logger.debug(f'Realtime HUD timing: shape={getattr(frame,"shape",None)}, region={requested if region_mode else "full"}, capture_ms={(captured-start)*1000:.1f}, nav_ms={nav_ms:.1f}, target_ms={target_ms:.1f}, total_ms={(clock.monotonic()-start)*1000:.1f}, nav={nav}, target={target}')
+                    n=Marker(nav['pit'],nav['yaw'],nav['confidence'],nav['z']<0) if nav else None
+                    t=Marker(target['pit'],target['yaw'],target['confidence'],occluded=target['occ']) if target else None
+                    valid_context=context_ok()
+                    args=dict(age=clock.monotonic()-start,confirmed_context=valid_context,require_target=True)
+                    if smooth:args['observed_at']=start
+                    d=planner.step(n,t,**args)
+                    if d.status=='aligned':
+                        if local_station and not finish_station('alignment verified',leased,verified_alignment=True):return False
+                        if self._rt_native_sca_handoff:return True
+                        self.ap_ckb('log','Realtime alignment complete')
+                        aligned=True
+                        self._rt_last_alignment=(clock.monotonic(),original,n,t)
+                        return True
+                    if d.status=='abort':
+                        self.ap_ckb('log',f'Realtime alignment aborted: {d.source}')
+                        return finish_station('planner abort: '+d.source,leased) if local_station else False
+                    if d.status=='hold' and planner.bad in (1,6):
+                        self.ap_ckb('log',f'Realtime alignment waiting: {d.source}, compass={n}, target={t}')
+                    if smooth:
+                        if not leased.update(d.pulses if d.status=='pulse' else []):
+                            self.ap_ckb('log','Realtime smooth: lease stopped')
+                            return finish_station('lease stopped',leased) if local_station else False
+                        if d.status=='pulse' and planner.steps%4==1:
+                            self.ap_ckb('log',f'Realtime smooth: {d.source}, leases={d.pulses}; compass={n}; target={t}; rates={planner.rate}; tau={planner.tau}')
+                        clock.sleep(max(.025,.10-(clock.monotonic()-start)))
+                        continue
+                    if d.status=='pulse':
+                        if not context_ok():
+                            return finish_station('pulse guard') if local_station else False
+                        if dual:
+                            self.ap_ckb('log',f'Realtime dual: {d.source}, pulses={d.pulses}; compass={n}; target={t}')
+                            if not apply_pulses(self.keys,d.pulses,context_ok):
+                                self.ap_ckb('log','Realtime dual: stopped before or during pulse')
+                                return finish_station('dual pulse stopped') if local_station else False
+                            clock.sleep(max(.025,.10-(clock.monotonic()-start)))
+                            continue
+                        key={('pitch',1):'PitchUpButton',('pitch',-1):'PitchDownButton',('yaw',1):'YawRightButton',('yaw',-1):'YawLeftButton'}[(d.axis,d.sign)]
+                        self.ap_ckb('log',f'Realtime alignment: {d.source}, {d.axis}, {d.duration:.2f}s; compass={n}; target={t}')
+                        try:
+                            self.keys.send(key,hold=d.duration,repeat=1,repeat_delay=.005)
+                        finally:
+                            self.keys.send(key,state=0,repeat_delay=.005)
+                    clock.sleep(max(.025,.10-(clock.monotonic()-start)))
+        finally:
+            clear_type9_gate()
+            # This finally follows LeaseWatchdog.__exit__. Never infer a join
+            # from log text or assume closure when the watchdog is still alive.
+            if local_station and smooth and release_probe is not None:
+                try:
+                    from station_release_telemetry_candidate import snapshot_release
+                    self._rt_cli_release_telemetry=snapshot_release(manager,
+                        run_id=getattr(self,'_rt_cli_run_id',None),destination=original,window=h,
+                        probe=release_probe,now_mono=clock.monotonic(),now_wall=clock.time())
+                except Exception:
+                    self._rt_cli_release_telemetry=None  # diagnostics never alter gameplay
+            if smooth and profile and aligned:
+                try:
+                    current_status=getattr(self.status,'current_data',None)
+                    current_ship=getattr(self.jn,'ship',None)
+                    learned=planner.export_calibration()
+                    axes=learned.get('axes',{})
+                    confirmed=any(v.get('rate_samples',0)>=2 or v.get('tau_samples',0)>=2 for v in axes.values())
+                    if confirmed and profile_key(current_ship,current_status)==profile and learned!=loaded_calibration:
+                        if save_calibration(cache_path,profile,learned):
+                            self.ap_ckb('log',f'Realtime calibration updated: {learned}')
+                except Exception as exc:
+                    self.ap_ckb('log',f'Realtime calibration cache not saved: {exc}')
+        self.ap_ckb('log','Realtime alignment stopped (deadline or context change)')
+        return finish_station('deadline or guard changed') if local_station else False
+
+    def gated_jump_test(self, scr_reg):
+        """One supervised, exact-journal hyperspace test in Elite Dangerous."""
+        import win32gui
+        import time as clock
+        from pathlib import Path
+        from jump_validation_lab import JumpGate
+        from jump_runtime_adapter import JumpEvidenceAdapter, resolve_fuel_bound
+        from gated_jump_sequence import run_one_jump
+        from multi_jump_sequence import select_remaining_route, normalize_route_evidence, validate_unarmed_batch
+        h=win32gui.FindWindow(None,'Elite - Dangerous (CLIENT)')
+        def active():return bool(h and win32gui.GetForegroundWindow()==h and self.fsd_assist_enabled and not self.keys.activate_window)
+        def say(msg):self.ap_ckb('log',msg)
+        def press(name):
+            if not active():raise EDAP_Interrupt()
+            binding=self.keys.keys.get(name)
+            if not binding or binding.get('mods') or binding.get('hold'):raise ValueError('unsupported direct game binding '+name)
+            try:self.keys.send(name,hold=.10,repeat=1,repeat_delay=.005)
+            finally:self.keys.send(name,state=0,repeat_delay=.005)
+        if not active():raise ValueError('foreground or local game control not ready')
+        directory=Path(self.jn.current_log).parent
+        adapter=JumpEvidenceAdapter(directory);adapter.initialize()
+        first_raw=adapter.poll(foreground=active())
+        plan=select_remaining_route(first_raw,requested_hops=1)
+        bound=resolve_fuel_bound(first_raw.loadout)
+        gate=JumpGate(plan.remaining,max_fuel_per_jump=bound.value)
+        first=normalize_route_evidence(plan,first_raw,gate);obs=first.observation
+        fault=gate._basic(obs,pre=True)
+        if not first.ready_baseline or fault or obs.current!=gate.route[0] or obs.target!=gate.expected:
+            raise ValueError('initial jump preflight failed: '+(fault or 'route/baseline unverified'))
+        say(f'Gated jump preflight: {obs.current.name} -> {gate.expected.name}, fuel={obs.fuel_main:.2f}/{obs.fuel_capacity:.2f}, max={bound.value:.2f}')
+        if not self.realtime_align(scr_reg):raise ValueError('alignment not verified; no jump requested')
+        proof=getattr(self,'_rt_last_alignment',None)
+        if not proof or clock.monotonic()-proof[0]>.5 or not proof[2] or not proof[3] or proof[2].behind or proof[3].occluded:
+            raise ValueError('alignment proof expired or obstructed')
+        current_raw=adapter.poll(foreground=active(),aligned=True,unobstructed=True)
+        validate_unarmed_batch(first.cursor,current_raw,gate.expected)
+        current=normalize_route_evidence(plan,current_raw,gate)
+        if not current.ready_baseline or clock.monotonic()-proof[0]>.5 or current.observation.route!=obs.route or current.observation.current!=obs.current or current.observation.target!=obs.target or current.loadout!=first.loadout:
+            raise ValueError('jump preflight changed after alignment')
+        def poll(cursor):
+            if not active() or adapter.cursor!=cursor:raise ValueError('context or journal cursor changed')
+            e_raw=adapter.poll(foreground=active())
+            if e_raw.loadout!=first.loadout:raise ValueError('ship loadout changed')
+            e=normalize_route_evidence(plan,e_raw,gate)
+            return e.batch,e.observation
+        def reconcile_poll(cursor):
+            # Terminal observation only. Do not call normal gate normalization,
+            # press(), alignment, throttle or any other game control here.
+            from dataclasses import replace
+            if adapter.cursor!=cursor:raise ValueError('reconciliation cursor changed')
+            e=adapter.poll(foreground=active())
+            if e.loadout!=first.loadout:raise ValueError('ship loadout changed')
+            o=e.observation;raw=tuple(o.route)
+            if raw:
+                starts=[i for i in range(len(plan.original)) if raw==plan.original[i:]]
+                if len(starts)!=1:raise ValueError('reconciliation raw route changed')
+                origin=plan.original.index(plan.remaining[0])
+                o=replace(o,route=plan.remaining[max(0,starts[0]-origin):])
+            return e.batch,o
+        result=run_one_jump(gate,current.observation,current.cursor,poll=poll,active=active,
+             jump_once=lambda:press('HyperSuperCombination'),throttle_max=lambda:press('SetSpeed100'),throttle_zero=lambda:press('SetSpeedZero'),
+             monotonic=clock.monotonic,wall_time=clock.time,sleep=clock.sleep,log=say,
+             reconcile_poll=reconcile_poll,reconcile_continue=lambda:bool(self.fsd_assist_enabled))
+        if not result.success:
+            if result.reconciliation is not None:
+                self._rt_cli_result=result.reason
+                say('Terminal safety stop: '+result.reason+'; postarrival_safe='+str(result.reconciliation.postarrival_safe)+
+                    '; no additional jump or maneuver authorized')
+                raise EDAP_Interrupt()
+            raise ValueError('Gated jump stopped: '+result.reason)
+        self.jump_cnt+=1
+        say('Gated one-jump test complete; no additional jump requested')
+        self._rt_cli_result='arrival_confirmed'
+        return True
+
     def mnvr_to_target(self, scr_reg):
         """ Maneuver to Target using compass then target before performing a jump."""
         logger.debug('mnvr_to_target entered')
+        if self.config.get('RealtimeAlignment'):
+            if not self.realtime_align(scr_reg):
+                raise Exception('Realtime alignment failed; jump not started')
+            if getattr(self,'_rt_native_sca_handoff',False):
+                self._rt_cli_result='native_sca_handoff'
+                self.ap_ckb('log','Local station alignment handed off to native SCA; no further input')
+                raise EDAP_Interrupt()
+            if self.config.get('RealtimeAlignmentTestOnly', True):
+                self.ap_ckb('log','Realtime alignment test complete; no jump requested')
+                if getattr(self,'_rt_cli_mode',None)=='align':self._rt_cli_result='alignment_confirmed'
+                raise EDAP_Interrupt()
+            self.set_throttle_100()
+            return
 
         if not self._is_in_supercruise_or_space():
             for _ in range(10):
@@ -2554,6 +3001,15 @@ class EDAutopilot:
         # TODO - can we enable this? Seems like a better way
         # nav_route_parser = NavRouteParser()
         logger.debug('self.jn.ship_state='+str(self.jn.ship_state()))
+        if getattr(self,'_rt_cli_mode',None)=='jump':
+            if not (self.config.get('RealtimeAlignment') and self.config.get('RealtimeAlignmentTestOnly',True)):
+                raise ValueError('bounded jump requires realtime test configuration')
+            self.gated_jump_test(scr_reg)
+            raise EDAP_Interrupt()
+        if self.config.get('RealtimeAlignment') and self.config.get('RealtimeAlignmentTestOnly', True):
+            # Test only: no undocking, sun-avoidance, jump, or other assists.
+            self.mnvr_to_target(scr_reg)
+            return FSDAssistReturn.Failed
 
         starttime = time.time()
         starttime -= 20  # to account for first instance not doing positioning
@@ -3005,7 +3461,14 @@ class EDAutopilot:
 
             if self.fsd_assist_enabled:
                 logger.debug("Running fsd_assist")
-                set_focus_elite_window()
+                if getattr(self,'_rt_cli_mode',None) in ('align','jump'):
+                    import win32gui
+                    h=win32gui.FindWindow(None,'Elite - Dangerous (CLIENT)')
+                    if not h or win32gui.GetForegroundWindow()!=h:
+                        self.fsd_assist_enabled=False
+                        self._rt_cli_result='foreground_not_ready';self._rt_cli_mode=None
+                        self.ap_ckb('fsd_stop');continue
+                else:set_focus_elite_window()
                 self.update_overlay()
                 self.jump_cnt = 0
                 self.refuel_cnt = 0
@@ -3016,15 +3479,18 @@ class EDAutopilot:
                 try:
                     fin = self.fsd_assist(self.scrReg)
                 except EDAP_Interrupt:
+                    if getattr(self,'_rt_cli_mode',None) and self._rt_cli_result=='running':self._rt_cli_result='finished_or_stopped'
                     logger.debug("Caught stop exception")
                     self.keys.release_all_keys()
                 except Exception as e:
+                    if getattr(self,'_rt_cli_mode',None):self._rt_cli_result='failed: '+str(e)
                     logger.debug("FSD Assist trapped generic:"+str(e))
                     print("Trapped generic:"+str(e))
                     traceback.print_exc()
 
                 self.stop_sco_monitoring()
                 self.fsd_assist_enabled = False
+                self._rt_cli_mode=None
                 self.ap_ckb('fsd_stop')
                 self.update_overlay()
 

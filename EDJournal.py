@@ -229,6 +229,8 @@ class EDJournal:
             'odyssey': True,
             'status': 'in_space',
             'type': None,
+            'ship_id': None,
+            'alignment_loadout': None,
             'location': None,
             'star_class': None,
             'target': None,
@@ -438,6 +440,8 @@ class EDJournal:
             # parse ship type
             elif log_event == 'LoadGame':
                 self.ship['type'] = log['Ship'].lower()
+                self.ship['ship_id'] = log.get('ShipID')
+                self.ship['alignment_loadout'] = None
                 self.ship['ship_size'] = get_ship_size(log['Ship'])
 
             # Parse Loadout
@@ -445,6 +449,9 @@ class EDJournal:
             # or after changing the ship in Outfitting, or when docking SRV back in mothership
             elif log_event == 'Loadout':
                 self.ship['type'] = log['Ship'].lower()
+                from alignment_calibration_store import loadout_fingerprint
+                self.ship['ship_id'] = log.get('ShipID')
+                self.ship['alignment_loadout'] = loadout_fingerprint(log)
                 self.ship['ship_size'] = get_ship_size(log['Ship'])
                 self.ship['cargo_capacity'] = log['CargoCapacity']
                 self.ship['has_fuel_scoop'] = check_fuel_scoop(log['Modules'])

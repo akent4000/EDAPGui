@@ -23,6 +23,15 @@ Constraints:  This file will use the latest modified *.binds file
 """
 
 
+
+# Map physical keys from the Russian JCUKEN keyboard to standard DirectInput codes.
+_RU_KEY_ALIASES = {'Key_\u0439': 'Key_Q', 'Key_\u0446': 'Key_W', 'Key_\u0443': 'Key_E', 'Key_\u043a': 'Key_R', 'Key_\u0435': 'Key_T', 'Key_\u043d': 'Key_Y', 'Key_\u0433': 'Key_U', 'Key_\u0448': 'Key_I', 'Key_\u0449': 'Key_O', 'Key_\u0437': 'Key_P', 'Key_\u0445': 'Key_LeftBracket', 'Key_\u044a': 'Key_RightBracket', 'Key_\u0444': 'Key_A', 'Key_\u044b': 'Key_S', 'Key_\u0432': 'Key_D', 'Key_\u0430': 'Key_F', 'Key_\u043f': 'Key_G', 'Key_\u0440': 'Key_H', 'Key_\u043e': 'Key_J', 'Key_\u043b': 'Key_K', 'Key_\u0434': 'Key_L', 'Key_\u0436': 'Key_SemiColon', 'Key_\u044d': 'Key_Apostrophe', 'Key_\u044f': 'Key_Z', 'Key_\u0447': 'Key_X', 'Key_\u0441': 'Key_C', 'Key_\u043c': 'Key_V', 'Key_\u0438': 'Key_B', 'Key_\u0442': 'Key_N', 'Key_\u044c': 'Key_M', 'Key_\u0431': 'Key_Comma', 'Key_\u044e': 'Key_Period', 'Key_\u0451': 'Key_Grave', 'Key_\u0419': 'Key_Q', 'Key_\u0426': 'Key_W', 'Key_\u0423': 'Key_E', 'Key_\u041a': 'Key_R', 'Key_\u0415': 'Key_T', 'Key_\u041d': 'Key_Y', 'Key_\u0413': 'Key_U', 'Key_\u0428': 'Key_I', 'Key_\u0429': 'Key_O', 'Key_\u0417': 'Key_P', 'Key_\u0425': 'Key_LeftBracket', 'Key_\u042a': 'Key_RightBracket', 'Key_\u0424': 'Key_A', 'Key_\u042b': 'Key_S', 'Key_\u0412': 'Key_D', 'Key_\u0410': 'Key_F', 'Key_\u041f': 'Key_G', 'Key_\u0420': 'Key_H', 'Key_\u041e': 'Key_J', 'Key_\u041b': 'Key_K', 'Key_\u0414': 'Key_L', 'Key_\u0416': 'Key_SemiColon', 'Key_\u042d': 'Key_Apostrophe', 'Key_\u042f': 'Key_Z', 'Key_\u0427': 'Key_X', 'Key_\u0421': 'Key_C', 'Key_\u041c': 'Key_V', 'Key_\u0418': 'Key_B', 'Key_\u0422': 'Key_N', 'Key_\u042c': 'Key_M', 'Key_\u0411': 'Key_Comma', 'Key_\u042e': 'Key_Period', 'Key_\u0401': 'Key_Grave'}
+
+def _binding_scan_code(key, layout):
+    if layout.casefold().startswith("ru"):
+        key = _RU_KEY_ALIASES.get(key, key)
+    return SCANCODE[key]
+
 @final
 class EDKeys:
 
@@ -145,6 +154,7 @@ class EDKeys:
             return {}
         bindings_tree = parse(latest_bindings)
         bindings_root = bindings_tree.getroot()
+        keyboard_layout = bindings_root.findtext("KeyboardLayout", default="")
 
         for item in bindings_root:
             if item.tag in self.keys_to_obtain:
@@ -174,10 +184,10 @@ class EDKeys:
                 try:
                     if key is not None:
                         binding = {}
-                        binding['key'] = SCANCODE[key]
+                        binding['key'] = _binding_scan_code(key, keyboard_layout)
                         binding['mods'] = []
                         for mod in mods:
-                            binding['mods'].append(SCANCODE[mod])
+                            binding['mods'].append(_binding_scan_code(mod, keyboard_layout))
                         if hold is not None:
                             binding['hold'] = True
                 except KeyError:
@@ -215,7 +225,7 @@ class EDKeys:
             return {}
 
         try:
-            with open(latest_bindings, 'r') as file:
+            with open(latest_bindings, 'r', encoding='utf-8-sig') as file:
                 my_xml = file.read()
                 my_dict = xmltodict.parse(my_xml)
                 return my_dict
@@ -227,7 +237,7 @@ class EDKeys:
     def check_hotkey_in_bindings(self, key_name: str) -> str:
         """ Check for the action keys. """
         ret = []
-        for key, value in self.bindings['Root'].items():
+        for key, value in self.bindings.get('Root', {}).items():
             if type(value) is dict:
                 primary = value.get('Primary', None)
                 if primary is not None:

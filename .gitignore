@@ -24,3 +24,21 @@ configs/ship_configs.json
 test/match/
 debug-output/
 runs/
+/hud-training/raw/
+/hud-training/raw-wide/
+/configs/alignment-calibration.json
+/configs/.edap-control/
+/graphics-backup-*/
+
+# Local-only runtime, captures, profiles, and personal records
+*.log
+/venv/
+/.runtime/
+/ship-hud-profiles.json
+/ship-hud-type9-current-candidate.json
+/hud-detector-fixtures.json
+/EDAP-Keyboard-mapping.json
+/configs/AP.before-realtime.json
+/LIVE-TEST-*.md
+/.env
+.env.*
