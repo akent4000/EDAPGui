@@ -1,0 +1,1019 @@
+{
+  "interpretation": "pairs are median elapsed ms / mean process CPU ms across repeated runs; virtual seconds are fixture inputs; Windows process CPU deltas may be coarse",
+  "profile": {
+    "profiled_total_ms": 4868.9836,
+    "top_cumulative": [
+      {
+        "calls": 3,
+        "cumulative_ms": 4934.1518,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 482,
+        "name": "simulate",
+        "own_ms": 2.0404,
+        "primitive": 3
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 4790.0204,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 410,
+        "name": "leg",
+        "own_ms": 10.8349,
+        "primitive": 48
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 2792.538,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 354,
+        "name": "departure",
+        "own_ms": 13.2611,
+        "primitive": 48
+      },
+      {
+        "calls": 569190,
+        "cumulative_ms": 2380.9906,
+        "file": "copy.py",
+        "line": 128,
+        "name": "deepcopy",
+        "own_ms": 1250.139,
+        "primitive": 147894
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 2239.6409,
+        "file": "synthetic_departure_handoff_review.py",
+        "line": 274,
+        "name": "review_synthetic",
+        "own_ms": 6.9547,
+        "primitive": 48
+      },
+      {
+        "calls": 37584,
+        "cumulative_ms": 1902.478,
+        "file": "copy.py",
+        "line": 227,
+        "name": "_deepcopy_dict",
+        "own_ms": 289.8254,
+        "primitive": 432
+      },
+      {
+        "calls": 624,
+        "cumulative_ms": 1790.6417,
+        "file": "copy.py",
+        "line": 210,
+        "name": "_deepcopy_tuple",
+        "own_ms": 5.3964,
+        "primitive": 96
+      },
+      {
+        "calls": 624,
+        "cumulative_ms": 1789.3345,
+        "file": "copy.py",
+        "line": 211,
+        "name": "<listcomp>",
+        "own_ms": 16.8495,
+        "primitive": 96
+      },
+      {
+        "calls": 17424,
+        "cumulative_ms": 1748.3802,
+        "file": "copy.py",
+        "line": 259,
+        "name": "_reconstruct",
+        "own_ms": 126.8137,
+        "primitive": 288
+      },
+      {
+        "calls": 12396,
+        "cumulative_ms": 1668.9131,
+        "file": "dataclasses.py",
+        "line": 1265,
+        "name": "asdict",
+        "own_ms": 21.3874,
+        "primitive": 12396
+      },
+      {
+        "calls": 173688,
+        "cumulative_ms": 1633.8574,
+        "file": "dataclasses.py",
+        "line": 1289,
+        "name": "_asdict_inner",
+        "own_ms": 619.2382,
+        "primitive": 12396
+      },
+      {
+        "calls": 51,
+        "cumulative_ms": 1210.318,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 430,
+        "name": "snapshot",
+        "own_ms": 1.4819,
+        "primitive": 51
+      },
+      {
+        "calls": 51,
+        "cumulative_ms": 1034.9676,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 435,
+        "name": "<listcomp>",
+        "own_ms": 8.3939,
+        "primitive": 51
+      },
+      {
+        "calls": 50856,
+        "cumulative_ms": 700.1374,
+        "file": "dataclasses.py",
+        "line": 1323,
+        "name": "<genexpr>",
+        "own_ms": 70.7375,
+        "primitive": 50262
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 306.1062,
+        "file": "synthetic_departure_handoff_review.py",
+        "line": 99,
+        "name": "_prefix",
+        "own_ms": 9.9,
+        "primitive": 48
+      },
+      {
+        "calls": 96,
+        "cumulative_ms": 303.7335,
+        "file": "route_task_orchestrator.py",
+        "line": 94,
+        "name": "checkpoint",
+        "own_ms": 4.8533,
+        "primitive": 96
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 296.2673,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 318,
+        "name": "market",
+        "own_ms": 4.4332,
+        "primitive": 48
+      },
+      {
+        "calls": 1267740,
+        "cumulative_ms": 255.8923,
+        "file": "~",
+        "line": 0,
+        "name": "<method 'get' of 'dict' objects>",
+        "own_ms": 255.3847,
+        "primitive": 1267740
+      },
+      {
+        "calls": 187812,
+        "cumulative_ms": 234.0335,
+        "file": "dataclasses.py",
+        "line": 1253,
+        "name": "_is_dataclass_instance",
+        "own_ms": 116.8519,
+        "primitive": 187812
+      },
+      {
+        "calls": 2634,
+        "cumulative_ms": 218.1858,
+        "file": "__init__.py",
+        "line": 183,
+        "name": "dumps",
+        "own_ms": 13.71,
+        "primitive": 2634
+      },
+      {
+        "calls": 2634,
+        "cumulative_ms": 200.0145,
+        "file": "encoder.py",
+        "line": 183,
+        "name": "encode",
+        "own_ms": 12.1995,
+        "primitive": 2634
+      },
+      {
+        "calls": 2106,
+        "cumulative_ms": 188.4914,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 78,
+        "name": "js",
+        "own_ms": 4.7443,
+        "primitive": 2106
+      },
+      {
+        "calls": 2634,
+        "cumulative_ms": 184.8053,
+        "file": "encoder.py",
+        "line": 205,
+        "name": "iterencode",
+        "own_ms": 184.8053,
+        "primitive": 2634
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 165.5489,
+        "file": "route_task_orchestrator.py",
+        "line": 420,
+        "name": "authorize_trade",
+        "own_ms": 3.1051,
+        "primitive": 48
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 160.6245,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 253,
+        "name": "station",
+        "own_ms": 3.5185,
+        "primitive": 48
+      },
+      {
+        "calls": 96,
+        "cumulative_ms": 150.8964,
+        "file": "departure_task_runtime.py",
+        "line": 122,
+        "name": "read_baseline",
+        "own_ms": 51.487,
+        "primitive": 96
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 141.1659,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 210,
+        "name": "navigation",
+        "own_ms": 4.5622,
+        "primitive": 48
+      },
+      {
+        "calls": 1248,
+        "cumulative_ms": 137.8169,
+        "file": "copy.py",
+        "line": 201,
+        "name": "_deepcopy_list",
+        "own_ms": 14.9871,
+        "primitive": 1248
+      },
+      {
+        "calls": 48,
+        "cumulative_ms": 136.9366,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 289,
+        "name": "service",
+        "own_ms": 4.4569,
+        "primitive": 48
+      },
+      {
+        "calls": 3,
+        "cumulative_ms": 136.0851,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 440,
+        "name": "report",
+        "own_ms": 0.3401,
+        "primitive": 3
+      }
+    ],
+    "top_own": [
+      {
+        "calls": 569190,
+        "cumulative_ms": 2380.9906,
+        "file": "copy.py",
+        "line": 128,
+        "name": "deepcopy",
+        "own_ms": 1250.139,
+        "primitive": 147894
+      },
+      {
+        "calls": 173688,
+        "cumulative_ms": 1633.8574,
+        "file": "dataclasses.py",
+        "line": 1289,
+        "name": "_asdict_inner",
+        "own_ms": 619.2382,
+        "primitive": 12396
+      },
+      {
+        "calls": 37584,
+        "cumulative_ms": 1902.478,
+        "file": "copy.py",
+        "line": 227,
+        "name": "_deepcopy_dict",
+        "own_ms": 289.8254,
+        "primitive": 432
+      },
+      {
+        "calls": 1267740,
+        "cumulative_ms": 255.8923,
+        "file": "~",
+        "line": 0,
+        "name": "<method 'get' of 'dict' objects>",
+        "own_ms": 255.3847,
+        "primitive": 1267740
+      },
+      {
+        "calls": 2634,
+        "cumulative_ms": 184.8053,
+        "file": "encoder.py",
+        "line": 205,
+        "name": "iterencode",
+        "own_ms": 184.8053,
+        "primitive": 2634
+      },
+      {
+        "calls": 683094,
+        "cumulative_ms": 130.5735,
+        "file": "~",
+        "line": 0,
+        "name": "<built-in method builtins.id>",
+        "own_ms": 130.5735,
+        "primitive": 683094
+      },
+      {
+        "calls": 17424,
+        "cumulative_ms": 1748.3802,
+        "file": "copy.py",
+        "line": 259,
+        "name": "_reconstruct",
+        "own_ms": 126.8137,
+        "primitive": 288
+      },
+      {
+        "calls": 205572,
+        "cumulative_ms": 123.8626,
+        "file": "~",
+        "line": 0,
+        "name": "<built-in method builtins.hasattr>",
+        "own_ms": 121.8241,
+        "primitive": 205572
+      },
+      {
+        "calls": 187812,
+        "cumulative_ms": 234.0335,
+        "file": "dataclasses.py",
+        "line": 1253,
+        "name": "_is_dataclass_instance",
+        "own_ms": 116.8519,
+        "primitive": 187812
+      },
+      {
+        "calls": 530043,
+        "cumulative_ms": 116.4303,
+        "file": "~",
+        "line": 0,
+        "name": "<built-in method builtins.isinstance>",
+        "own_ms": 116.4303,
+        "primitive": 530043
+      },
+      {
+        "calls": 510054,
+        "cumulative_ms": 97.1943,
+        "file": "copy.py",
+        "line": 182,
+        "name": "_deepcopy_atomic",
+        "own_ms": 97.1943,
+        "primitive": 510054
+      },
+      {
+        "calls": 100566,
+        "cumulative_ms": 74.5801,
+        "file": "trade_snapshot_adapter.py",
+        "line": 60,
+        "name": "identity",
+        "own_ms": 74.5801,
+        "primitive": 100566
+      },
+      {
+        "calls": 50856,
+        "cumulative_ms": 700.1374,
+        "file": "dataclasses.py",
+        "line": 1323,
+        "name": "<genexpr>",
+        "own_ms": 70.7375,
+        "primitive": 50262
+      },
+      {
+        "calls": 16812,
+        "cumulative_ms": 116.4521,
+        "file": "dataclasses.py",
+        "line": 1235,
+        "name": "fields",
+        "own_ms": 68.8993,
+        "primitive": 16812
+      },
+      {
+        "calls": 56736,
+        "cumulative_ms": 92.441,
+        "file": "copy.py",
+        "line": 243,
+        "name": "_keep_alive",
+        "own_ms": 66.301,
+        "primitive": 56736
+      },
+      {
+        "calls": 201,
+        "cumulative_ms": 58.7104,
+        "file": "decoder.py",
+        "line": 343,
+        "name": "raw_decode",
+        "own_ms": 54.3634,
+        "primitive": 201
+      },
+      {
+        "calls": 145452,
+        "cumulative_ms": 52.8251,
+        "file": "~",
+        "line": 0,
+        "name": "<built-in method builtins.getattr>",
+        "own_ms": 52.8251,
+        "primitive": 145452
+      },
+      {
+        "calls": 96,
+        "cumulative_ms": 150.8964,
+        "file": "departure_task_runtime.py",
+        "line": 122,
+        "name": "read_baseline",
+        "own_ms": 51.487,
+        "primitive": 96
+      },
+      {
+        "calls": 19512,
+        "cumulative_ms": 66.261,
+        "file": "trade_snapshot_adapter.py",
+        "line": 18,
+        "name": "timestamp",
+        "own_ms": 38.0027,
+        "primitive": 19512
+      },
+      {
+        "calls": 138798,
+        "cumulative_ms": 37.2202,
+        "file": "~",
+        "line": 0,
+        "name": "<method 'append' of 'list' objects>",
+        "own_ms": 37.2202,
+        "primitive": 138798
+      },
+      {
+        "calls": 90636,
+        "cumulative_ms": 35.084,
+        "file": "dataclasses.py",
+        "line": 1250,
+        "name": "<genexpr>",
+        "own_ms": 35.084,
+        "primitive": 90636
+      },
+      {
+        "calls": 1728,
+        "cumulative_ms": 43.8139,
+        "file": "dataclasses.py",
+        "line": 1455,
+        "name": "replace",
+        "own_ms": 29.8769,
+        "primitive": 1728
+      },
+      {
+        "calls": 48504,
+        "cumulative_ms": 66.0344,
+        "file": "synthetic_multicycle_sim.py",
+        "line": 198,
+        "name": "<genexpr>",
+        "own_ms": 29.5723,
+        "primitive": 48504
+      },
+      {
+        "calls": 17424,
+        "cumulative_ms": 26.804,
+        "file": "~",
+        "line": 0,
+        "name": "<method '__reduce_ex__' of 'object' objects>",
+        "own_ms": 26.804,
+        "primitive": 17424
+      },
+      {
+        "calls": 144,
+        "cumulative_ms": 32.2851,
+        "file": "synthetic_departure_handoff_review.py",
+        "line": 152,
+        "name": "<listcomp>",
+        "own_ms": 25.0383,
+        "primitive": 144
+      },
+      {
+        "calls": 1776,
+        "cumulative_ms": 23.5683,
+        "file": "multi_jump_sequence.py",
+        "line": 135,
+        "name": "_contiguous",
+        "own_ms": 22.5692,
+        "primitive": 1776
+      },
+      {
+        "calls": 12396,
+        "cumulative_ms": 1668.9131,
+        "file": "dataclasses.py",
+        "line": 1265,
+        "name": "asdict",
+        "own_ms": 21.3874,
+        "primitive": 12396
+      },
+      {
+        "calls": 18312,
+        "cumulative_ms": 84.9783,
+        "file": "trade_snapshot_adapter.py",
+        "line": 64,
+        "name": "time",
+        "own_ms": 21.1219,
+        "primitive": 18312
+      },
+      {
+        "calls": 34848,
+        "cumulative_ms": 75.8207,
+        "file": "copy.py",
+        "line": 264,
+        "name": "<genexpr>",
+        "own_ms": 20.8699,
+        "primitive": 34848
+      },
+      {
+        "calls": 17424,
+        "cumulative_ms": 25.4617,
+        "file": "copyreg.py",
+        "line": 104,
+        "name": "__newobj__",
+        "own_ms": 17.6512,
+        "primitive": 17424
+      }
+    ]
+  },
+  "profile_repeats": 3,
+  "repeats": 9,
+  "synthetic_only": true,
+  "table": [
+    {
+      "cycles": 1,
+      "init_ms_elapsed_cpu": [
+        0.7902,
+        1.7361
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          12.4701,
+          6.9444
+        ],
+        [
+          14.876,
+          13.8889
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        1.8299,
+        3.4722
+      ],
+      "total_elapsed_min_max_ms": [
+        8.9707,
+        33.6809
+      ],
+      "total_ms_elapsed_cpu": [
+        31.951,
+        26.0417
+      ],
+      "virtual_seconds": 171.0
+    },
+    {
+      "cycles": 2,
+      "init_ms_elapsed_cpu": [
+        0.6921,
+        0.0
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          13.207,
+          10.4167
+        ],
+        [
+          15.1198,
+          8.6806
+        ],
+        [
+          17.2905,
+          12.1528
+        ],
+        [
+          19.7502,
+          10.4167
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        3.1635,
+        1.7361
+      ],
+      "total_elapsed_min_max_ms": [
+        19.9125,
+        76.55
+      ],
+      "total_ms_elapsed_cpu": [
+        70.5801,
+        43.4028
+      ],
+      "virtual_seconds": 337.0
+    },
+    {
+      "cycles": 3,
+      "init_ms_elapsed_cpu": [
+        0.7085,
+        1.7361
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          13.5691,
+          8.6806
+        ],
+        [
+          15.768,
+          8.6806
+        ],
+        [
+          18.1963,
+          15.625
+        ],
+        [
+          18.6964,
+          10.4167
+        ],
+        [
+          20.1379,
+          15.625
+        ],
+        [
+          22.2536,
+          15.625
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        4.5977,
+        6.9444
+      ],
+      "total_elapsed_min_max_ms": [
+        32.9001,
+        127.9679
+      ],
+      "total_ms_elapsed_cpu": [
+        118.6884,
+        83.3333
+      ],
+      "virtual_seconds": 503.0
+    },
+    {
+      "cycles": 4,
+      "init_ms_elapsed_cpu": [
+        0.7584,
+        3.4722
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          12.1048,
+          8.6806
+        ],
+        [
+          14.3762,
+          8.6806
+        ],
+        [
+          16.2932,
+          13.8889
+        ],
+        [
+          19.4437,
+          10.4167
+        ],
+        [
+          20.9372,
+          15.625
+        ],
+        [
+          21.2868,
+          17.3611
+        ],
+        [
+          23.8942,
+          13.8889
+        ],
+        [
+          25.7925,
+          19.0972
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        7.0485,
+        5.2083
+      ],
+      "total_elapsed_min_max_ms": [
+        49.065,
+        182.1351
+      ],
+      "total_ms_elapsed_cpu": [
+        168.8969,
+        116.3194
+      ],
+      "virtual_seconds": 669.0
+    },
+    {
+      "cycles": 5,
+      "init_ms_elapsed_cpu": [
+        0.4713,
+        1.7361
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          4.7343,
+          5.2083
+        ],
+        [
+          5.0302,
+          12.1528
+        ],
+        [
+          7.1784,
+          6.9444
+        ],
+        [
+          6.5319,
+          15.625
+        ],
+        [
+          7.435,
+          12.1528
+        ],
+        [
+          8.0738,
+          15.625
+        ],
+        [
+          8.1128,
+          15.625
+        ],
+        [
+          10.0074,
+          17.3611
+        ],
+        [
+          14.3905,
+          19.0972
+        ],
+        [
+          15.8916,
+          20.8333
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        2.8946,
+        5.2083
+      ],
+      "total_elapsed_min_max_ms": [
+        69.1687,
+        253.6464
+      ],
+      "total_ms_elapsed_cpu": [
+        76.6556,
+        147.5694
+      ],
+      "virtual_seconds": 835.0
+    },
+    {
+      "cycles": 6,
+      "init_ms_elapsed_cpu": [
+        0.2855,
+        0.0
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          4.3888,
+          6.9444
+        ],
+        [
+          5.9729,
+          12.1528
+        ],
+        [
+          6.5155,
+          10.4167
+        ],
+        [
+          6.2392,
+          8.6806
+        ],
+        [
+          6.6881,
+          15.625
+        ],
+        [
+          13.1351,
+          15.625
+        ],
+        [
+          7.7734,
+          13.8889
+        ],
+        [
+          10.0325,
+          19.0972
+        ],
+        [
+          9.3469,
+          15.625
+        ],
+        [
+          8.9497,
+          19.0972
+        ],
+        [
+          10.49,
+          20.8333
+        ],
+        [
+          10.4198,
+          22.5694
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        3.1265,
+        6.9444
+      ],
+      "total_elapsed_min_max_ms": [
+        83.7502,
+        323.2663
+      ],
+      "total_ms_elapsed_cpu": [
+        95.6933,
+        187.5
+      ],
+      "virtual_seconds": 1001.0
+    },
+    {
+      "cycles": 7,
+      "init_ms_elapsed_cpu": [
+        0.3388,
+        0.0
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          4.5105,
+          8.6806
+        ],
+        [
+          5.1395,
+          10.4167
+        ],
+        [
+          6.3516,
+          10.4167
+        ],
+        [
+          6.1853,
+          8.6806
+        ],
+        [
+          9.2314,
+          13.8889
+        ],
+        [
+          9.9582,
+          13.8889
+        ],
+        [
+          8.6847,
+          13.8889
+        ],
+        [
+          10.365,
+          17.3611
+        ],
+        [
+          10.1765,
+          17.3611
+        ],
+        [
+          10.2144,
+          17.3611
+        ],
+        [
+          10.1544,
+          20.8333
+        ],
+        [
+          11.5008,
+          20.8333
+        ],
+        [
+          10.9642,
+          19.0972
+        ],
+        [
+          12.0742,
+          24.3056
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        4.9349,
+        8.6806
+      ],
+      "total_elapsed_min_max_ms": [
+        108.9441,
+        390.0521
+      ],
+      "total_ms_elapsed_cpu": [
+        120.5625,
+        227.4306
+      ],
+      "virtual_seconds": 1167.0
+    },
+    {
+      "cycles": 8,
+      "init_ms_elapsed_cpu": [
+        0.3059,
+        0.0
+      ],
+      "per_leg_ms_elapsed_cpu": [
+        [
+          4.6601,
+          5.2083
+        ],
+        [
+          5.0044,
+          12.1528
+        ],
+        [
+          5.9176,
+          10.4167
+        ],
+        [
+          6.2481,
+          10.4167
+        ],
+        [
+          6.8241,
+          12.1528
+        ],
+        [
+          8.1454,
+          15.625
+        ],
+        [
+          8.2564,
+          13.8889
+        ],
+        [
+          14.4294,
+          17.3611
+        ],
+        [
+          10.6166,
+          15.625
+        ],
+        [
+          10.0824,
+          20.8333
+        ],
+        [
+          13.7127,
+          13.8889
+        ],
+        [
+          33.5639,
+          26.0417
+        ],
+        [
+          34.1017,
+          26.0417
+        ],
+        [
+          36.909,
+          26.0417
+        ],
+        [
+          38.347,
+          24.3056
+        ],
+        [
+          41.0747,
+          31.25
+        ]
+      ],
+      "report_ms_elapsed_cpu": [
+        12.3125,
+        8.6806
+      ],
+      "total_elapsed_min_max_ms": [
+        134.5864,
+        485.7987
+      ],
+      "total_ms_elapsed_cpu": [
+        287.0008,
+        289.9306
+      ],
+      "virtual_seconds": 1333.0
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "authorizes_input": false,
+  "automatic_resume": false,
+  "comparisons_equal": 74,
+  "repeats": 12,
+  "synthetic_only": true,
+  "table": [
+    {
+      "baseline": {
+        "elapsed_median_ms": 69.0277,
+        "elapsed_min_max_ms": [
+          67.8589,
+          73.1275
+        ],
+        "process_cpu_mean_ms": 66.4062
+      },
+      "candidate": {
+        "elapsed_median_ms": 63.3594,
+        "elapsed_min_max_ms": [
+          58.8698,
+          76.4183
+        ],
+        "process_cpu_mean_ms": 62.5
+      },
+      "cycles": 2,
+      "elapsed_paired_median_reduction_pct": 8.66
+    },
+    {
+      "baseline": {
+        "elapsed_median_ms": 166.1302,
+        "elapsed_min_max_ms": [
+          163.2041,
+          173.3784
+        ],
+        "process_cpu_mean_ms": 158.8542
+      },
+      "candidate": {
+        "elapsed_median_ms": 146.437,
+        "elapsed_min_max_ms": [
+          144.4505,
+          162.0003
+        ],
+        "process_cpu_mean_ms": 144.5312
+      },
+      "cycles": 4,
+      "elapsed_paired_median_reduction_pct": 11.15
+    },
+    {
+      "baseline": {
+        "elapsed_median_ms": 447.9501,
+        "elapsed_min_max_ms": [
+          442.2829,
+          466.7657
+        ],
+        "process_cpu_mean_ms": 432.2917
+      },
+      "candidate": {
+        "elapsed_median_ms": 385.092,
+        "elapsed_min_max_ms": [
+          378.2437,
+          396.3912
+        ],
+        "process_cpu_mean_ms": 371.0938
+      },
+      "cycles": 8,
+      "elapsed_paired_median_reduction_pct": 13.9
+    }
+  ]
+}

@@ -81,6 +81,12 @@ def js(v):
 def digest(v):
     return hashlib.sha256(js(v).encode()).hexdigest()
 
+def _record_json_fields(record):
+    # Synthetic single-threaded journal records are primitive values. Call only
+    # immediately inside snapshot/report's synchronous detached JSON boundary.
+    return {"file":record.file,"offset":record.offset,"sequence":record.sequence,"data":record.data}
+
+
 def wire(v):
     # JSON-normalized exact comparison of generated artificial records, no
     # mutable dataclass retained in the public report.
@@ -432,7 +438,7 @@ class Simulator:
         payload=dict(schema=SCHEMA_SIM,cycles=self.cycles,completed_legs=self.completed_legs,
             state=dict(time=self.t,site=self.site.system.name,credits=self.credits,
                  cargo=self.cargo,fuel=self.fuel,ship=SHIP),
-            journal=[asdict(x) for x in self.journal.records],cursor=asdict(self.journal.cursor),
+            journal=[_record_json_fields(x) for x in self.journal.records],cursor=asdict(self.journal.cursor),
             ledger=self.ledger,effects=self.effects,stage_seconds=self.stage_seconds,
             next_boundary=self.next_boundary,
             synthetic_only=True,authorizes_input=False,automatic_resume=False)
@@ -446,7 +452,7 @@ class Simulator:
             unique_effects=len({x["token"] for x in self.effects}),effect_count=len(self.effects),
             journal_records=self.journal.cursor.sequence,confirmed_trades=len(self.receipts),
             stopped=self.stopped,last_completed_boundary=None if self.stopped else self.last_boundary,
-            current_journal=[asdict(x) for x in self.journal.records],current_effects=self.effects))
+            current_journal=[_record_json_fields(x) for x in self.journal.records],current_effects=self.effects))
 
 def resume_from_checkpoint(raw):
     """Only deterministic replay of this synthetic fixture's completed prefix.
