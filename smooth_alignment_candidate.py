@@ -241,10 +241,18 @@ class SmoothAlignmentLab:
             # the real total angular error shrinks. Track that total instead.
             metric=hypot(chosen.pitch,chosen.yaw) if nav.behind else abs(err)
             if previous is None or previous[0]!=sign or previous[1]-metric>=threshold:
-                best,stalls=metric,0
-            else:best,stalls=previous[1],previous[2]+1
-            self.progress[key]=(sign,best,stalls)
-            if stalls>=12:return self._release('abort','no_progress',now)
+                best,stalls,held=metric,0,0.
+            else:
+                best,stalls,held=previous[1],previous[2]+1,previous[3]
+                if nav.behind and was_active==sign:
+                    # Count only time requested by the prior still-valid lease.
+                    # Never count a hold without an active lease, or a gap
+                    # after lease expiration. This is planned, not OS-confirmed, time.
+                    held+=max(0.,min(now,self.lease_end.get(axis,now))-
+                              max(previous[4],self.run_start.get(axis,now)))
+            self.progress[key]=(sign,best,stalls,held,now)
+            if (nav.behind and stalls>=3 and held>=1.8-1e-9) or (not nav.behind and stalls>=12):
+                return self._release('abort','no_progress',now)
             if nav.behind:
                 duration=self.MAX_LEASE
             elif near:
