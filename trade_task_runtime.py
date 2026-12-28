@@ -5,7 +5,8 @@ A future caller must provide an independent image verifier and foreground
 attestor. Fake callbacks are used only by tests. A callback is invoked at most
 once per persisted checkpoint; a crash or exception is an uncertain outcome.
 """
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 import hashlib
 import json
@@ -324,51 +325,138 @@ class TradeStore:
             return ledger
 
 
+# Only fixed stage names and relative monotonic durations leave the instrument.
+# No order IDs, permit tokens, labels, frame bytes, wall times or exception text.
+TIMING_STAGES = frozenset({
+    "prepare_preview","prepare_dialog_verifier","prepare_snapshot","prepare_evidence_freshness",
+    "prepare_plan","prepare_checkpoint",
+    "submit_load","submit_preview","submit_dialog_verifier","submit_snapshot","submit_evidence_freshness",
+    "submit_claim","submit_checkpoint","submit_final_freshness","submit_block_cas",
+    "submit_callback","observe_load","observe_receipt_poll","observe_reconcile",
+    "observe_cas",
+})
+MAX_TIMING_SAMPLES = 512
+MAX_TIMING_TICK = (1 << 63)-1
+
+
+@dataclass(frozen=True)
+class TradeTimingSample:
+    stage: str
+    duration_ns: int
+    outcome: str  # "returned" or "raised"; not a trade verdict
+
+
+class TradeStageTiming:
+    """Optional bounded in-memory diagnostics. Never persisted with the ledger.
+
+    Uses only a built-in monotonic clock, not the transaction wall clock.
+    No callbacks, logging, file output, locking waits or game I/O.
+    Ordinary timing/diagnostic failures drop the sample.
+    """
+    def __init__(self, capacity=MAX_TIMING_SAMPLES):
+        if type(capacity) is not int or not 1<=capacity<=MAX_TIMING_SAMPLES:
+            raise ValueError("invalid trade timing capacity")
+        self._samples=deque(maxlen=capacity)
+
+    def snapshot(self):
+        return tuple(self._samples)
+
+    @staticmethod
+    def _tick():
+        try:
+            t=time.perf_counter_ns()
+            if type(t) is int and 0<=t<=MAX_TIMING_TICK:
+                return t
+        except Exception:
+            pass
+        return None
+
+    @contextmanager
+    def measure(self,stage):
+        start=self._tick()
+        outcome="raised"
+        try:
+            yield
+            outcome="returned"
+        finally:
+            # See original exception/return unchanged even if clock/append fails.
+            try:
+                end=self._tick()
+                if (stage in TIMING_STAGES and start is not None and end is not None
+                        and start<=end):
+                    self._samples.append(TradeTimingSample(stage,end-start,outcome))
+            except Exception:
+                pass
+
+
 class TradeRuntime:
     """Caller-owned adapters only; no default game UI or foreground hooks."""
-    def __init__(self,reader,store,*,dialog_verifier=None,foreground_verifier=None,clock=time.time):
+    def __init__(self,reader,store,*,dialog_verifier=None,foreground_verifier=None,clock=time.time,timing=None):
         self.reader=reader
         self.store=store
         self.dialog_verifier=dialog_verifier
         self.foreground_verifier=foreground_verifier
         self.clock=clock
+        # Accept the built-in collector only; never execute arbitrary sinks.
+        self.timing=timing if type(timing) is TradeStageTiming else None
 
-    def _evidence(self,order,fixture,age):
-        now=self.clock()
-        preview=preview_from_fixture(order,fixture,self.dialog_verifier,
-                                     self.foreground_verifier,now,age)
-        evidence=self.reader.evidence(preview)
+    def _measure(self,stage):
+        return self.timing.measure(stage) if self.timing is not None else nullcontext()
+
+    def _evidence(self,order,fixture,age,operation):
+        verifier=self.dialog_verifier
+        if self.timing is not None and callable(verifier):
+            original_verifier=verifier
+            def verifier(f):
+                with self._measure(operation+"_dialog_verifier"):
+                    return original_verifier(f)
+        with self._measure(operation+"_preview"):
+            now=self.clock()
+            preview=preview_from_fixture(order,fixture,verifier,
+                                         self.foreground_verifier,now,age)
+        with self._measure(operation+"_snapshot"):
+            evidence=self.reader.evidence(preview)
         # Re-evaluate time after expensive reads; caller-supplied fixture must
         # still be fresh, not merely fresh before journal parsing.
-        now=self.clock()
-        fixture_check(fixture,now,age)
-        check_foreground(fixture,self.foreground_verifier,now)
+        with self._measure(operation+"_evidence_freshness"):
+            now=self.clock()
+            fixture_check(fixture,now,age)
+            check_foreground(fixture,self.foreground_verifier,now)
         return evidence,now
 
     def prepare(self,order,fixture,**limits):
-        evidence,now=self._evidence(order,fixture,limits.get("preview_age",1.5))
-        return self.store.create(prepare(order,evidence,now,**limits))
+        evidence,now=self._evidence(order,fixture,limits.get("preview_age",1.5),"prepare")
+        with self._measure("prepare_plan"):
+            task=prepare(order,evidence,now,**limits)
+        with self._measure("prepare_checkpoint"):
+            return self.store.create(task)
 
     def submit_once(self,fixture,submit_callback):
         require(callable(submit_callback),"caller-owned submit callback required")
-        ledger=self.store.load()
+        with self._measure("submit_load"):
+            ledger=self.store.load()
         task=ledger.task
         require(task.phase==Phase.PREPARED,"trade already issued/committed/blocked; do not resubmit")
-        evidence,now=self._evidence(task.order,fixture,task.preview_age)
-        issued=claim(task,evidence,now,consumed_tokens=set(ledger.consumed_tokens))
+        evidence,now=self._evidence(task.order,fixture,task.preview_age,"submit")
+        with self._measure("submit_claim"):
+            issued=claim(task,evidence,now,consumed_tokens=set(ledger.consumed_tokens))
         # Durable CAS and consumed token are written before caller action.
-        persisted=self.store.cas(ledger,issued)
+        with self._measure("submit_checkpoint"):
+            persisted=self.store.cas(ledger,issued)
         try:
-            now=self.clock()
-            fixture_check(fixture,now,task.preview_age)
-            check_foreground(fixture,self.foreground_verifier,now)
+            with self._measure("submit_final_freshness"):
+                now=self.clock()
+                fixture_check(fixture,now,task.preview_age)
+                check_foreground(fixture,self.foreground_verifier,now)
         except Rejected as exc:
-            return self.store.cas(persisted,blocked(issued,"foreground/fixture changed before callback: "+str(exc)))
+            with self._measure("submit_block_cas"):
+                return self.store.cas(persisted,blocked(issued,"foreground/fixture changed before callback: "+str(exc)))
         permit=SubmissionPermit(issued.order.order_id,issued.token,issued.order.side,
             issued.order.commodity,issued.order.market,issued.order.amount,
             issued.unit_price,issued.order.amount*issued.unit_price)
         try:
-            submit_callback(permit)
+            with self._measure("submit_callback"):
+                submit_callback(permit)
         except Exception as exc:
             # Callback may have acted. Preserve ISSUED and consumed token for
             # read-only observation. Never retry even if callback raised.
@@ -376,7 +464,8 @@ class TradeRuntime:
         return persisted
 
     def observe_once(self):
-        ledger=self.store.load()
+        with self._measure("observe_load"):
+            ledger=self.store.load()
         task=ledger.task
         require(task.phase in (Phase.ISSUED,Phase.WAITING),"no pending trade to observe")
         now=self.clock()
@@ -384,14 +473,16 @@ class TradeRuntime:
             result=blocked(task,"evidence deadline; do not resubmit")
         else:
             try:
-                evidence=self.reader.post(task.baseline)
+                with self._measure("observe_receipt_poll"):
+                    evidence=self.reader.post(task.baseline)
                 now=self.clock()
                 if now>task.deadline:
                     result=blocked(task,"evidence deadline; do not resubmit")
                 elif evidence is None:
                     result=waiting(task,"journal/cargo advanced during read; gather evidence only")
                 else:
-                    result=observe(task,*evidence,now,seen_events=set(ledger.seen_events))
+                    with self._measure("observe_reconcile"):
+                        result=observe(task,*evidence,now,seen_events=set(ledger.seen_events))
             except Rejected as exc:
                 from jump_runtime_adapter import TransientSnapshot
                 now=self.clock()
@@ -401,4 +492,5 @@ class TradeRuntime:
                     result=waiting(task,"transient snapshot; gather evidence only")
                 else:
                     result=blocked(task,"read-only journal/snapshot error: "+str(exc))
-        return self.store.cas(ledger,result)
+        with self._measure("observe_cas"):
+            return self.store.cas(ledger,result)
