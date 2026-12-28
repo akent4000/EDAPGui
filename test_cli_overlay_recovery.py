@@ -1,7 +1,7 @@
 """Mocked tests of exact patched GUI/overlay source; no native window creation,
 no game input, no EDAPGui/ED_AP/EDlogger import or live process interaction.
 """
-import ast,types,unittest,logging
+import ast,types,unittest,logging,threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -28,7 +28,7 @@ def overlay_class(gui):
 class TestOverlay(unittest.TestCase):
     def make(self):
         g=Mock();g.IsWindow.side_effect=lambda h:h in (100,20);g.GetWindowText.return_value='Elite - Dangerous (CLIENT)';g.FindWindow.return_value=0;g.IsIconic.return_value=False;g.GetWindowRect.return_value=(10,20,110,220)
-        O,V=overlay_class(g);o=O();o.parent='Elite - Dangerous (CLIENT)';o.hWindow=100;o.tHwnd=20;o.targetRect=V(10,20,100,200);o._closed=False;o._target_visible=True
+        O,V=overlay_class(g);o=O();o.parent='Elite - Dangerous (CLIENT)';o.hWindow=100;o.tHwnd=20;o.targetRect=V(10,20,100,200);o._closed=False;o._target_visible=True;o._close_lock=threading.Lock();o._native_hwnd=100
         return g,o,V
     def test_destroyed_target_hides(self):
         g,o,_=self.make();g.IsWindow.side_effect=lambda h:h==100

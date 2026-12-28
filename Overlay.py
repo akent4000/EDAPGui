@@ -72,6 +72,11 @@ class Overlay:
         self.tHwnd = None
         self._target_visible = False
         self._closed = False
+        # The native HWND belongs to the message-pump thread. Keep it
+        # independently of the cosmetic paint handle, which may be cleared
+        # by a redraw race while shutdown still needs to address the window.
+        self._close_lock = threading.Lock()
+        self._native_hwnd = None
         self.overlay_thr = threading.Thread(target=self.overlay_win32_run)
         self.overlay_thr.setDaemon(False)
         self.overlay_thr.start()
@@ -105,7 +110,7 @@ class Overlay:
         if not self.parent or self.tHwnd:
             style |= win32con.WS_VISIBLE
 
-        self.hWindow = win32gui.CreateWindowEx(
+        hwnd = win32gui.CreateWindowEx(
             exStyle,
             wndClassAtom,
             None, # WindowName
@@ -120,17 +125,39 @@ class Overlay:
             None # lpParam
         )
 
-        win32gui.SetLayeredWindowAttributes(self.hWindow, 0x00ffffff, 255, win32con.LWA_COLORKEY | win32con.LWA_ALPHA)
+        # Publication and close request share a lock. If close happened before
+        # CreateWindowEx completed, destroy on this owner thread and never pump.
+        with self._close_lock:
+            self._native_hwnd = hwnd
+            closing = self._closed
+            if not closing:
+                self.hWindow = hwnd
+        try:
+            if closing:
+                return
+            win32gui.SetLayeredWindowAttributes(hwnd, 0x00ffffff, 255, win32con.LWA_COLORKEY | win32con.LWA_ALPHA)
+            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
+                win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
 
-        win32gui.SetWindowPos(self.hWindow, win32con.HWND_TOPMOST, 0, 0, 0, 0,
-            win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
+            # A missing/replaced target must not leave the overlay on the desktop.
+            self.overlay_paint()
 
-        # A missing/replaced target must not leave the overlay on the desktop.
-        self.overlay_paint()
-
-
-        # Dispatch messages, this function needs to be its own task to run forever until Quit
-        win32gui.PumpMessages()
+            # An asynchronous WM_CLOSE posted after publication is queued even
+            # if the pump has not started yet.
+            win32gui.PumpMessages()
+        finally:
+            # WM_DESTROY clears native ownership. If setup failed or the pump
+            # returned without it, close the still-owned window on this thread.
+            with self._close_lock:
+                owns_window = self._native_hwnd == hwnd
+            try:
+                if owns_window and win32gui.IsWindow(hwnd):
+                    win32gui.DestroyWindow(hwnd)
+            finally:
+                with self._close_lock:
+                    self._closed = True
+                    self._native_hwnd = None
+                    self.hWindow = None
 
     @staticmethod
     def _invalid_handle(exc):
@@ -278,11 +305,15 @@ class Overlay:
         floating_text.pop(key, None)
 
     def overlay_quit(self):
-        self._closed = True
-        if self.hWindow and win32gui.IsWindow(self.hWindow):
-            try: win32gui.PostMessage(self.hWindow, win32con.WM_CLOSE, 0, 0)
-            except pywintypes.error as exc:
-                if not self._invalid_handle(exc): raise
+        # PostMessage is asynchronous. Hold the lock through posting so
+        # WM_DESTROY cannot retire this handle between lookup and dispatch.
+        with self._close_lock:
+            self._closed = True
+            hwnd = self._native_hwnd
+            if hwnd and win32gui.IsWindow(hwnd):
+                try: win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                except pywintypes.error as exc:
+                    if not self._invalid_handle(exc): raise
 
     def _overlay_cleanup_loop(self):
         """ Cleans up the overlay by removing overlays that are old from the list. """
@@ -459,8 +490,7 @@ class Overlay:
 
         win32gui.DrawText(hdc,  txt,  -1,  rect,   win32con.DT_LEFT | win32con.DT_NOCLIP | win32con.DT_SINGLELINE | win32con.DT_TOP   )
 
-    @staticmethod 
-    def wndProc(hWnd, message, wParam, lParam):
+    def wndProc(self, hWnd, message, wParam, lParam):
         global lines, quadrilaterals, text
         if message == win32con.WM_PAINT:
             hdc, paintStruct = win32gui.BeginPaint(hWnd)
@@ -491,9 +521,10 @@ class Overlay:
             return 0
 
         elif message == win32con.WM_DESTROY:
-            self._closed = True
-            self.hWindow = None
-            #print 'Closing the window.'
+            with self._close_lock:
+                self._closed = True
+                self.hWindow = None
+                self._native_hwnd = None
             win32gui.PostQuitMessage(0)
             return 0
 
