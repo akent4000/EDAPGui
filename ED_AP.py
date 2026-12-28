@@ -2103,6 +2103,11 @@ class EDAutopilot:
                         finally:
                             self.keys.send(key,state=0,repeat_delay=.005)
                     clock.sleep(max(.025,.10-(clock.monotonic()-start)))
+                # A guard denial in the while condition has the same terminal
+                # semantics as a denial in leased.update(). Finish while the
+                # old lease object is still in scope so it is closed first;
+                # __exit__ then joins watchdog before telemetry finally.
+                if local_station:return finish_station('deadline or guard changed',leased)
         finally:
             clear_type9_gate()
             # This finally follows LeaseWatchdog.__exit__. Never infer a join
