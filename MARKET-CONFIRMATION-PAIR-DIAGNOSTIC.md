@@ -1,0 +1,7 @@
+# Read-only confirmation pair contract
+
+Independent callback contract for Gold/Silver BUY and full-lot SELL confirmation observations. No live capture/provider, input, registry, route, or transaction proof. Separate side-specific full padded modal envelopes include all fields and decorative edges; no tolerance or mask. Original snapshot times, independent station read, exact complete raw context, strict current market/status/cargo and two distinct post-OCR captures are checked. Final original capture age stays <=1.5 s, including the final context calculation. Identical full-frame pixels refuse conservatively; different pixels or callback metadata do not establish true provenance. All returns remain diagnostic-only.
+
+Synthetic tests: 9 methods including four side/item simulated success cases and negative changed body, stale/deadline, duplicate, inconsistent snapshots, mutable context and station cases. Historical separate-state confirmations refuse equality; no actual same-state confirmation pair has been established. A stored quantity-focused repeat had 17 differing decorative-border pixels while an older smaller interior was identical. This new experiment keeps the complete strict envelope, no edge exclusion. Stored copies are not independent recaptures; no timestamp remint and no live timing assertion. No private captures/calibrations included.
+
+Run `python -B -m unittest test_confirmation_pair_synthetic` from repository root.
