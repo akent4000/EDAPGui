@@ -958,6 +958,12 @@ class EDAutopilot:
         # b_pt = [0.0, 0.0]
         full_compass_image2 = cv2.cvtColor(full_compass_image, cv2.COLOR_BGRA2BGR)
         ml_res = (provider or self.mach_learn).model_predict(ModelType.Compass, full_compass_image2, '')
+        if provider is None:
+            from legacy_best_detection import select_legacy_detections
+            ml_res = select_legacy_detections(ml_res, full_compass_image2.shape,
+                                             ('compass', 'navpoint', 'navpoint-behind'))
+            if ml_res is None:
+                return None
         if ml_res and len(ml_res) > 0:
             for ml in ml_res:
                 if ml.class_name == 'compass':
@@ -1039,6 +1045,9 @@ class EDAutopilot:
             cy=n_compass_quad.top+n_compass_quad.height/2
             mx=compass_quad.width*.05;my=compass_quad.height*.05
             if not (compass_quad.left-mx <= cx <= compass_quad.left+compass_quad.width+mx and compass_quad.top-my <= cy <= compass_quad.top+compass_quad.height+my):
+                return None
+        if provider is None:
+            if compass_quad.width <= n_compass_quad.width or compass_quad.height <= n_compass_quad.height:
                 return None
         # Continue calc
         final_x_pct = 2*(((n_compass_quad.left-compass_quad.left) / (compass_quad.width - n_compass_quad.width)) - 0.5)  # X as percent (-1.0 to 1.0, 0.0 in the center)
@@ -1175,6 +1184,12 @@ class EDAutopilot:
         target_occ_quad = Quad()
         target_image2 = cv2.cvtColor(dst_image_unfiltered, cv2.COLOR_BGRA2BGR)
         ml_res = (provider or self.mach_learn).model_predict(ModelType.Target, target_image2, '')
+        if provider is None:
+            from legacy_best_detection import select_legacy_detections
+            ml_res = select_legacy_detections(ml_res, target_image2.shape,
+                                             ('target', 'target-occluded'))
+            if ml_res is None:
+                return None
         if ml_res and len(ml_res) > 0:
             for ml in ml_res:
                 if ml.class_name == 'target':
