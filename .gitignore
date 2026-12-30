@@ -42,3 +42,6 @@ runs/
 /LIVE-TEST-*.md
 /.env
 .env.*
+/configs/trade_loop_route.json
+/configs/scenarios/
+startup-*.log

@@ -25,6 +25,8 @@ class StatusParser:
             self.file_path = file_path if file_path else (get_path(FOLDERID.SavedGames, UserHandle.current)
                                                           + "/Frontier Developments/Elite Dangerous/Status.json")
         self.last_mod_time = None
+        self._last_file_identity = None
+        self._read_lock = threading.RLock()
 
         # Read json file data
         self.enable_log_flag_diffs = False
@@ -179,6 +181,12 @@ class StatusParser:
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def get_cleaned_data(self):
+        # One bounded metadata/JSON transaction per reader; never let a
+        # concurrent monitor publish a different file generation mid-read.
+        with self._read_lock:
+            return self._get_cleaned_data_locked()
+
+    def _get_cleaned_data_locked(self):
         """Loads data from the JSON file and returns cleaned data with only the necessary fields.
         {
         "timestamp":"2024-09-28T16:01:47Z",
@@ -204,33 +212,41 @@ class StatusParser:
             }
         }
         """
-        # Check if file changed
-        if self.get_file_modified_time() == self.last_mod_time:
-            #logger.debug(f'Status.json mod timestamp {self.last_mod_time} unchanged.')
-            #print(f'Status.json mod timestamp {self.last_mod_time} unchanged.')
-            return self.current_data
-
-        # Read file
-        attempt = 1
-        backoff = 0.1
-        while True:
-            if os.access(self.file_path, os.R_OK):
-                try:
-                    with open(self.file_path, 'r', encoding='utf-8') as file:
-                        data = json.load(file)
-                        if attempt > 2:
-                            logger.debug(f'Status.json read succeeded on attempt {attempt}.')
-                        break
-                except Exception as e:
-                    if attempt >= 2:
-                        logger.debug(f'An error occurred reading Status.json file (attempt {attempt}). File may be open.')
-                    sleep(backoff)
-                    backoff = min(backoff * 2, 1.0)
-                    attempt += 1
-            else:
-                sleep(backoff)
-                backoff = min(backoff * 2, 1.0)
-                attempt += 1
+        # Retry torn writes briefly, never spin indefinitely or report old
+        # cached state for a missing/replaced file. A decision-critical
+        # guarded caller additionally checks the fresh game timestamp.
+        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        last_error = None
+        for attempt in range(5):
+            try:
+                current = os.stat(self.file_path)
+                current_identity = identity(current)
+                if self.current_data is not None and current_identity == self._last_file_identity:
+                    return self.current_data
+                if current.st_size > 65536:
+                    raise ValueError('oversize Status snapshot')
+                with open(self.file_path, 'rb', buffering=0) as file:
+                    before = os.fstat(file.fileno())
+                    raw = file.read(min(before.st_size + 1, 65537))
+                    after = os.fstat(file.fileno())
+                latest = os.stat(self.file_path)
+                if not current_identity == identity(before) == identity(after) == identity(latest):
+                    raise OSError('Status changed during read')
+                if len(raw) != before.st_size or len(raw) > 65536:
+                    raise OSError('Status byte count changed')
+                data = json.loads(raw.decode('utf-8-sig'))
+                if type(data) is not dict or data.get('event') != 'Status' or type(data.get('Flags')) is not int:
+                    raise ValueError('invalid Status snapshot')
+                datetime.strptime(data['timestamp'], "%Y-%m-%dT%H:%M:%SZ")
+                read_identity = current_identity
+                read_mtime = latest.st_mtime
+                break
+            except (OSError, ValueError, UnicodeError, KeyError, TypeError) as exc:
+                last_error = exc
+                if attempt < 4:
+                    sleep(.025 * (2 ** attempt))
+        else:
+            raise RuntimeError('Status.json unavailable or unstable after 5 reads') from last_error
 
         # Combine flags from Flags and Flags2 into a single dictionary
         # combined_flags = {**self.translate_flags(data['Flags'])}
@@ -304,7 +320,10 @@ class StatusParser:
         # Store data
         self.last_data = self.current_data
         self.current_data = cleaned_data
-        self.last_mod_time = self.get_file_modified_time()
+        # Cache only the exact file generation that was parsed, not a later
+        # pathname observation which could incorrectly tag an older payload.
+        self.last_mod_time = read_mtime
+        self._last_file_identity = read_identity
         # logger.debug(f'Status.json mod timestamp {self.last_mod_time} updated.')
         # print(f'Status.json mod timestamp {self.last_mod_time} updated.')
         # print(json.dumps(data, indent=4))

@@ -1207,12 +1207,17 @@ class EDAutopilot:
         tar_quad = Quad()
         occluded = False
         if max_val > 0.0 or maxVal_occ > 0.0:
-            if max_val >= maxVal_occ:
+            from sc_approach_guard import choose_occluded
+            guarded = getattr(self, '_sc_approach_guard', None) is not None
+            choose_dashed = guarded and choose_occluded(max_val, maxVal_occ, scr_reg.target_occluded_thresh)
+            if guarded and not choose_dashed and max_val < scr_reg.target_thresh:
+                return None
+            if not choose_dashed and max_val >= maxVal_occ:
                 sel_pt = pt
                 sel_loc = pt
                 tar_quad = target_quad
                 occluded = False
-            elif maxVal_occ > max_val:
+            elif choose_dashed or maxVal_occ > max_val:
                 sel_pt = pt_occ
                 sel_loc = pt_occ
                 tar_quad = target_occ_quad
@@ -1309,6 +1314,17 @@ class EDAutopilot:
         return result
 
     def get_compass_target_offset(self) -> CompassTargetOffset | None:
+        # Central guard covers compass alignment, target alignment, and every
+        # fresh post-pulse observation made by EDShipControl.
+        off = self._get_compass_target_offset_unchecked()
+        guard = getattr(self, '_sc_approach_guard', None)
+        if guard is not None:
+            if off is None:
+                guard.stop('station marker or compass missing')
+            self._sc_guard_observe(off, moving=self.speed_demand not in ('Speed0', 'SCSpeed0'))
+        return off
+
+    def _get_compass_target_offset_unchecked(self) -> CompassTargetOffset | None:
         """
         Gets the Navigation and Target offsets and determines the best match between the two.
         @return: A TypedDict representing the compass and/or target information.
@@ -1435,6 +1451,7 @@ class EDAutopilot:
 
     def sc_disengage_ocr(self, scr_reg) -> bool:
         """ look for the "SUPERCRUISE OVERCHARGE ACTIVE" text using OCR, if in this region then return true. """
+        guarded_scope = getattr(self, '_sc_approach_scope', False)
         # Do we have cockpit view? If not, return
         if self.status.get_gui_focus() != GuiFocusNoFocus:
             return False
@@ -1459,6 +1476,10 @@ class EDAutopilot:
             logger.info(f"Disengage similarity with {str(ocr_textlist)} is {sim}")
 
         if sim > sim_match:
+            # The SC approach owner, not the OCR monitor, may act on a
+            # disengage observation. Require a stronger similarity there.
+            if guarded_scope or getattr(self, '_sc_approach_scope', False):
+                return sim >= .75
             self.ap_ckb('log+vce', 'Disengage Supercruise')
             self.keys.send('HyperSuperCombination')
 
@@ -1541,7 +1562,9 @@ class EDAutopilot:
                 # if self.sc_disengage_label_up(scr_reg):
                 # If active, latch active flag and let it be reset when out of SC
                 if not self._sc_disengage_active:
-                    self._sc_disengage_active = self.sc_disengage_ocr(self.scrReg)
+                    detected = self.sc_disengage_ocr(self.scrReg)
+                    if self._sc_sco_active_loop_enable:
+                        self._sc_disengage_active = detected
             # else:
             #     self._sc_disengage_active = False
 
@@ -1574,85 +1597,20 @@ class EDAutopilot:
         self.nav_panel.request_docking()
 
     def dock(self):
-        """ Docking sequence.  Assumes in normal space, will get closer to the Station
-        then zero the velocity and execute menu commands to request docking, when granted
-        will wait a configurable time for dock.  Perform Refueling and Repair.
-        """
-        # if not in normal space, give a few more sections as at times it will take a little bit
-        if self.jn.ship_state()['status'] != "in_space":
-            sleep(3)  # sleep a little longer
-
-        if self.jn.ship_state()['status'] != "in_space":
-            logger.error('In dock(), after wait, but still not in_space')
-
-        sleep(5)  # wait 5 seconds to get to 7.5km to request docking
-        self.set_throttle_50()
-
-        if self.jn.ship_state()['status'] != "in_space":
-            self.set_throttle_0()
-            logger.error('In dock(), after long wait, but still not in_space')
-            raise Exception('Docking failed (not in space)')
-
-        sleep(12)
-        # At this point (of sleep()) we should be < 7.5km from the station.  Go 0 speed
-        # if we get docking granted ED's docking computer will take over
-        self.set_throttle_0(repeat=2)
-        sleep(3)  # Wait for ship to come to stop
-        self.ap_ckb('log+vce', "Initiating Docking Procedure")
-        # Request docking through Nav panel.
-        self.request_docking()
-        sleep(1)
-
-        tries = self.config['DockingRetries']
-        granted = False
-        if self.jn.ship_state()['status'] == "dockinggranted":
-            granted = True
-        else:
-            for i in range(tries):
-                if self.jn.ship_state()['no_dock_reason'] == "Distance":
-                    self.set_throttle_50()
-                    sleep(5)
-                    self.set_throttle_0(repeat=2)
-                sleep(3)  # Wait for ship to come to stop
-                # Request docking through Nav panel.
-                self.request_docking()
-                self.set_throttle_0(repeat=2)
-
-                sleep(1.5)
-                if self.jn.ship_state()['status'] == "dockinggranted":
-                    granted = True
-                    # Go back to navigation tab
-                    # self.request_docking_cleanup()
-                    break
-                if self.jn.ship_state()['status'] == "dockingdenied":
-                    pass
-
-        if not granted:
-            self.ap_ckb('log', 'Docking denied: '+str(self.jn.ship_state()['no_dock_reason']))
-            logger.warning('Did not get docking authorization, reason:'+str(self.jn.ship_state()['no_dock_reason']))
-            raise Exception('Docking failed (Did not get docking authorization)')
-        else:
-            self.ap_ckb('log+vce', "Docking request granted")
-            # allow auto dock to take over
-            for i in range(self.config['WaitForAutoDockTimer']):
-                sleep(1)
-                if self.jn.ship_state()['status'] == "in_station":
-                    # go to top item, select (which should be refuel)
-                    self.keys.send('UI_Up', hold=3)
-                    self.keys.send('UI_Select')  # Refuel
-                    sleep(0.5)
-                    self.keys.send('UI_Right')  # Repair
-                    self.keys.send('UI_Select')
-                    sleep(0.5)
-                    self.keys.send('UI_Right')  # Ammo
-                    self.keys.send('UI_Select')
-                    sleep(0.5)
-                    self.keys.send("UI_Left", repeat=2)  # back to fuel
-                    return
-
-            self.ap_ckb('log', 'Auto dock timer timed out.')
-            logger.warning('Auto dock timer timed out. Aborting Docking.')
-            raise Exception('Docking failed (Auto dock timer timed out)')
+        """Guarded exact station docking; unverified profile is a handoff, never a guess."""
+        from night_native_docking_runtime import run_native_dock
+        from night_docking_guard import DockingStop
+        try:
+            run_native_dock(self)
+        except DockingStop as error:
+            self.ap_ckb('log', 'Docking handoff: ' + str(error))
+            logger.warning('Docking handoff: %s', error)
+            raise
+        self.ap_ckb('log+vce', 'Docking confirmed by journal and Status')
+        # Legacy menu presses were not service receipts. The separately
+        # audited service stage may now qualify refuel/repair/rearm.
+        self._station_services_pending = True
+        self.ap_ckb('log', 'Station services pending independent confirmation')
 
     def is_sun_dead_ahead(self, scr_reg):
         return scr_reg.sun_percent(scr_reg.screen) > 5
@@ -1762,7 +1720,7 @@ class EDAutopilot:
                             self.overlay.overlay_remove_floating_text('compass_rpy')
                             self.overlay.overlay_paint()
 
-                        off = self.ship_control.roll_clockwise_anticlockwise(off['roll'], auto_tune=self.auto_tune_rpy, cur_deg=off['roll'])
+                        off = self.ship_control.roll_clockwise_anticlockwise(off['roll'], auto_tune=self.auto_tune_rpy, cur_deg=off['roll'], prior_observation=off)
                     else:
                         break
 
@@ -1784,7 +1742,7 @@ class EDAutopilot:
                         self.overlay.overlay_remove_floating_text('compass_rpy')
                         self.overlay.overlay_paint()
 
-                    off = self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'])
+                    off = self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'], prior_observation=off)
                 else:
                     break
 
@@ -1803,7 +1761,7 @@ class EDAutopilot:
                         self.overlay.overlay_remove_floating_text('compass_rpy')
                         self.overlay.overlay_paint()
 
-                    off = self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'])
+                    off = self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'], prior_observation=off)
                 else:
                     break
 
@@ -2316,7 +2274,10 @@ class EDAutopilot:
                 # Check if target occluded
                 if tar_off1['tar_occ']:
                     self.occluded_reposition(scr_reg)
-                    self.ap_ckb('log+vce', 'Target Align')
+                    if getattr(self, '_sc_approach_guard', None) is not None:
+                        raise EDAP_Interrupt()
+                    # Reacquire instead of steering using stale pre-reposition data.
+                    return ScTargetAlignReturn.Lost
 
             # if self.is_destination_occluded(scr_reg):
             #     self.occluded_reposition(scr_reg)
@@ -2342,8 +2303,12 @@ class EDAutopilot:
             return ScTargetAlignReturn.Lost
 
         # We have Target or Compass. Are we close to Target?
+        align_steps = 0
         while ((abs(off['yaw']) > target_align_outer_lim) or
                (abs(off['pit']) > target_align_outer_lim)):
+            align_steps += 1
+            if align_steps > 40 and getattr(self, '_sc_approach_guard', None) is not None:
+                self._sc_approach_guard.stop('station alignment correction budget exhausted')
 
             target_align_outer_lim = target_align_inner_lim  # Keep aligning until we are within this lower range.
 
@@ -2368,14 +2333,14 @@ class EDAutopilot:
             if abs(off['pit']) > target_align_outer_lim:
                 # p_deg = off['pit']
                 # self.ship_control.pitch_up_down(p_deg)
-                self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'])
+                self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'] + target_align_pit_off, prior_observation=off)
 
             # Calc yaw time based on nav point location
             # y_deg = 0.0
             if abs(off['yaw']) > target_align_outer_lim:
                 # y_deg = off['yaw']
                 # self.ship_control.yaw_right_left(y_deg)
-                self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'])
+                self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'], prior_observation=off)
 
             # Check Target and Compass
             tar_off2 = self.get_compass_target_offset()
@@ -2389,7 +2354,7 @@ class EDAutopilot:
             #     off = nav_off2
             #     self.ap_ckb('log', 'Using Compass for Target Align')
                 # Check if Target is now behind us
-                if tar_off2['tar_behind'] < 0:
+                if tar_off2['tar_behind']:
                     self.ap_ckb('log', 'Target is behind us')
                     return ScTargetAlignReturn.Lost
 
@@ -2406,7 +2371,7 @@ class EDAutopilot:
             # Check if target occluded
             if tar_off2 and tar_off2['tar_occ']:
                 self.occluded_reposition(scr_reg)
-                self.ap_ckb('log+vce', 'Target Align')
+                return ScTargetAlignReturn.Lost
 
             # if self.is_destination_occluded(scr_reg):
             #     self.occluded_reposition(scr_reg)
@@ -2445,6 +2410,8 @@ class EDAutopilot:
         this is important because when we do nav_align() if it does not see the Nav Point
         in the compass (because it is a hollow circle), then it will pitch down, this will
         bring the target into view quickly. """
+        if getattr(self, '_sc_approach_guard', None) is not None:
+            self._sc_approach_guard.stop('occluded: unsafe blind reposition blocked')
         self.ap_ckb('log+vce', 'Target occluded, repositioning.')
         self.set_throttle_0()
         self.ship_control.pitch_up_down(-90)
@@ -2800,6 +2767,37 @@ class EDAutopilot:
         self.ship_control.pitch_up_down(20)
         return True
 
+    def _wait_native_undock_complete(self):
+        """Bound native ADC queue observation; never retry the launch or force a mode change."""
+        import time as clock
+        # The existing dock timer is the user's preferred observation budget.
+        # Keep a hard cap so a malformed configuration cannot wait indefinitely.
+        value = self.config.get('WaitForAutoDockTimer', 240)
+        timeout = min(300, max(5, value)) if type(value) is int else 240
+        started = clock.monotonic()
+        previous = None
+        while clock.monotonic() - started < timeout:
+            state = self.jn.ship_state()['status']
+            docked = self.status.get_flag(FlagsDocked)
+            snapshot = (state, docked)
+            if snapshot != previous:
+                logger.info('Native launch queue: status=%s Docked=%s elapsed=%.1fs',
+                            state, docked, clock.monotonic() - started)
+                previous = snapshot
+            if state == 'in_space' and not docked:
+                return
+            if state not in ('in_station', 'starting_undocking', 'in_undocking', 'in_space'):
+                msg = 'Native launch interrupted: unexpected state ' + str(state)
+                self.ap_ckb('log', msg)
+                raise RuntimeError(msg)
+            sleep(min(1.0, max(0.0, timeout - (clock.monotonic() - started))))
+        msg = ('Native launch queue timeout: status=%s Docked=%s after %ss; '
+               'no second launch or forced recovery') % (
+                    previous[0] if previous else None, previous[1] if previous else None, timeout)
+        self.ap_ckb('log', msg)
+        logger.warning(msg)
+        raise RuntimeError(msg)
+
     def waypoint_undock_seq(self):
         self.update_ap_status("Executing Undocking/Launch")
 
@@ -2825,8 +2823,7 @@ class EDAutopilot:
 
                 # need to wait until undock complete, that is when we are back in_space
                 # TODO - This maybe an FDEV error. On leaving a FC, no music was played so the journal never logged that we went into space.
-                while self.jn.ship_state()['status'] != 'in_space':
-                    sleep(1)
+                self._wait_native_undock_complete()
 
                 # If we are on a Fleet Carrier/Squadron Carrier we will pitch up 90 deg and fly away to avoid planet
                 if fleet_carrier or squadron_fleet_carrier:
@@ -2870,8 +2867,7 @@ class EDAutopilot:
                 self.undock()
 
                 # need to wait until undock complete, that is when we are back in_space
-                while self.jn.ship_state()['status'] != 'in_space':
-                    sleep(1)
+                self._wait_native_undock_complete()
                 self.update_ap_status("Undock Complete, accelerating")
 
             elif self.status.get_flag(FlagsLanded):
@@ -2912,16 +2908,22 @@ class EDAutopilot:
     def sc_engage(self, boost: bool) -> bool:
         """ Engages supercruise, then returns us to 50% speed, unless we are in SC already.
         """
-        # Check if we are already in SC
+        from sc_approach_guard import ApproachStop
+        guarded = getattr(self, '_sc_approach_scope', False)
+        # During guarded station entry the monitor begins only after the
+        # SC flag, exact station destination and solid acquisition are proven.
         if self.status.get_flag(FlagsSupercruise):
-            # Start SCO monitoring
-            self.start_sco_monitoring()
+            if not guarded:
+                self.start_sco_monitoring()
             return True
 
         self.set_throttle_100()
+        entry_deadline = time.monotonic() + 60 if guarded else None
 
         # While Mass Locked, keep boosting.
         while self.status.get_flag(FlagsFsdMassLocked):
+            if guarded and time.monotonic() >= entry_deadline:
+                raise ApproachStop('masslock clearance deadline exceeded')
             if boost:
                 self.keys.send('UseBoostJuice')
             sleep(1)
@@ -2929,20 +2931,32 @@ class EDAutopilot:
         # Engage Supercruise
         self.keys.send('Supercruise')
 
-        # Start SCO monitoring
-        self.start_sco_monitoring()
+        # Legacy caller keeps previous behavior. Guarded station owner
+        # starts monitoring after verified SC entry, not during charging.
+        if not guarded:
+            self.start_sco_monitoring()
 
         # Wait for jump to supercruise, keep boosting.
         while not self.status.get_flag(FlagsFsdJump):
+            if guarded and self.status.get_flag(FlagsSupercruise):
+                break
+            if guarded and time.monotonic() >= entry_deadline:
+                raise ApproachStop('supercruise charge deadline exceeded')
             if boost:
                 self.keys.send('UseBoostJuice')
             sleep(1)
 
         # Wait for supercruise
-        self.status.wait_for_flag_on(FlagsSupercruise, timeout=30)
+        entered = self.status.wait_for_flag_on(FlagsSupercruise, timeout=30)
+        if guarded and not entered:
+            raise ApproachStop('supercruise entry timeout')
 
-        # Revert to 50%
-        self.set_throttle_50()
+        # Orbital approach acquisition is at zero throttle; other existing
+        # callers keep their original 50% behavior.
+        if getattr(self, '_sc_approach_scope', False):
+            self.set_throttle_0()
+        else:
+            self.set_throttle_50()
 
         return True
 
@@ -2987,32 +3001,26 @@ class EDAutopilot:
         return True
 
     def supercruise_to_station(self, scr_reg, station_name: str) -> bool:
-        """ Supercruise to the specified target, which may be a station, FC, body, signal source, etc.
-        Returns True if we travel successfully travel there, else False. """
-        # If waypoint file has a Station Name associated then attempt targeting it
+        """Delegate the complete station approach to its guarded owner."""
+        from sc_approach_guard import ApproachStop, read_status, identity
         self.update_ap_status(f"Targeting Station: {station_name}")
-        # res = self.nav_panel.lock_destination(station_name)
-        # if not res:
-        #    return False
-
-        # if we are starting the waypoint docked at a station, we need to undock first
-        if self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded):
-            self.waypoint_undock_seq()
-
-        # Ensure we are in supercruise
-        self.sc_engage(False)
-
-        # Successful targeting of Station, lets go to it
-        sleep(3)  # Wait for compass to stop flashing blue!
-        if self.have_destination(scr_reg):
-            self.ap_ckb('log', " - Station: " + station_name)
-            self.update_ap_status(f"SC to Station: {station_name}")
-            self.sc_assist(scr_reg)
-        else:
-            self.ap_ckb('log', f" - Could not target station: {station_name}")
+        try:
+            target = identity(read_status(self.status.file_path))
+            if station_name and target[2].casefold() != station_name.casefold():
+                raise ApproachStop("selected station does not match waypoint")
+        except Exception as exc:
+            self.ap_ckb('log', "Station approach refused: " + str(exc))
             return False
-
-        return True
+        # The guarded owner handles departure and SC entry. Starting legacy
+        # sc_engage here would activate its old background drop path before
+        # the guarded scope is armed.
+        self.ap_ckb('log', " - Station: " + target[2])
+        self.update_ap_status(f"SC to Station: {target[2]}")
+        self.sc_assist(scr_reg)
+        # Do not let a non-docking return (e.g. no docking computer) count
+        # as a successful station waypoint.
+        return bool(self.status.get_flag(FlagsDocked) and
+                    self.jn.ship_state().get('cur_station', '').casefold() == target[2].casefold())
 
     def fsd_assist(self, scr_reg) -> FSDAssistReturn:
         """ FSD Route Assist. Jumps repeatedly to the destination system then returns.
@@ -3095,7 +3103,7 @@ class EDAutopilot:
                 # Should make it easier to get to the destination the other side of the star
                 off = self.get_compass_target_offset()
                 if off:
-                    self.ship_control.roll_clockwise_anticlockwise(off['roll'], auto_tune=self.auto_tune_rpy, cur_deg=off['roll'])
+                    self.ship_control.roll_clockwise_anticlockwise(off['roll'], auto_tune=self.auto_tune_rpy, cur_deg=off['roll'], prior_observation=off)
 
                 # Refuel
                 refueled = self.refuel_new(scr_reg)
@@ -3126,7 +3134,171 @@ class EDAutopilot:
             sleep(1)
             return FSDAssistReturn.Partial
 
+    def _sc_guard_observe(self, off, *, moving=False, require_solid=False):
+        from sc_approach_guard import read_status
+        if not self._sc_guard_game_foreground():
+            self._sc_approach_guard.stop('game foreground lost')
+        return self._sc_approach_guard.observe(read_status(self.status.file_path), off,
+                                               moving=moving, require_solid=require_solid)
+
     def sc_assist(self, scr_reg, do_docking=True):
+        """Guarded orbital SC approach, no blind recovery on planetary obstruction."""
+        from sc_approach_guard import ApproachStop
+        # The existing API supports non-station sightseeing targets. The
+        # exact-station exit fence must not mislabel these as stations.
+        if not do_docking:
+            return self._sc_assist_legacy_nonstation(scr_reg, False)
+        self._sc_approach_scope = True
+        self._sc_approach_guard = None
+        try:
+            # Stop and join any prior monitor BEFORE clearing its latch.
+            # Otherwise a previous loop can publish a delayed OCR result
+            # or reset the new run's latch after this approach begins.
+            self._sc_guard_quiesce_monitor()
+            self._sc_disengage_active = False
+            return self._sc_assist_guarded(scr_reg, do_docking)
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+            self.ap_ckb('log+vce', 'SC approach stopped: '+reason+'; manual clearance/replan required')
+            self.update_ap_status('SC approach stopped: '+reason)
+            self.stop_sco_monitoring()
+            try:
+                self.keys.release_all_keys()
+            finally:
+                # Do not use potentially blocked StatusParser during stop.
+                # Never focus another window or send controls into it.
+                if self._sc_guard_game_foreground():
+                    self.keys.send('SetSpeedZero', repeat=2)
+                self.speed_demand = None
+            if not isinstance(exc, (ApproachStop, EDAP_Interrupt)):
+                logger.exception('SC approach exception, fail-closed')
+            raise EDAP_Interrupt() from exc
+        finally:
+            self.stop_sco_monitoring()
+            self._sc_approach_guard = None
+            self._sc_approach_scope = False
+
+    def _sc_guard_game_foreground(self):
+        try:
+            import win32gui
+            handle = win32gui.FindWindow(None, 'Elite - Dangerous (CLIENT)')
+            return bool(handle and win32gui.GetForegroundWindow() == handle)
+        except Exception:
+            return False
+
+    def _sc_guard_quiesce_monitor(self):
+        from sc_approach_guard import ApproachStop
+        self.stop_sco_monitoring()
+        prior = getattr(self, '_sc_sco_active_loop_thread', None)
+        if prior is not None and prior.is_alive():
+            prior.join(timeout=3.0)
+            if prior.is_alive():
+                raise ApproachStop('previous SCO monitor did not stop; refusing stale latch')
+
+    def _sc_assist_guarded(self, scr_reg, do_docking=True):
+        from sc_approach_guard import ApproachStop, StationApproachGuard, identity, read_status, exact_station_exit
+        from pathlib import Path
+        logger.debug('Entered guarded sc_assist')
+        expected = identity(read_status(self.status.file_path))
+        self.ship_control.goto_cockpit_view()
+        if self.status.get_flag(FlagsSupercruise):
+            self.set_throttle_0()
+        if self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded):
+            self.update_overlay()
+            self.waypoint_undock_seq()
+        if identity(read_status(self.status.file_path)) != expected or not self.have_destination(scr_reg):
+            raise ApproachStop('destination compass unavailable or station changed')
+        self.sc_engage(False)
+        self.jn.ship_state()['interdicted'] = False
+        self.set_throttle_0()
+        s = read_status(self.status.file_path)
+        if identity(s) != expected:
+            raise ApproachStop('station changed during SC entry')
+        self._sc_approach_guard = StationApproachGuard(expected)
+        self._sc_guard_observe(None)
+        journal = Path(self.jn.get_latest_log())
+        journal_offset = journal.stat().st_size
+        self._sc_disengage_active = False
+        # Acquire target with zero throttle; the central observation guard
+        # checks altitude and explicit dashed target even during compass align.
+        if not self.compass_align(scr_reg):
+            raise ApproachStop('compass alignment failed')
+        off = self.get_compass_target_offset()
+        self._sc_guard_observe(off, require_solid=True)
+        self._sc_disengage_active = False
+        self.set_throttle_50()
+        self.start_sco_monitoring()
+        self.ap_ckb('log+vce', 'Target Align')
+
+        approach_deadline = time.monotonic() + 45 * 60
+        while True:
+            if time.monotonic() >= approach_deadline:
+                raise ApproachStop('station arrival deadline exceeded')
+            sleep(.05)
+            align_res = self.sc_target_align(scr_reg)
+            if align_res == ScTargetAlignReturn.Lost:
+                raise ApproachStop('station target lost; stop rather than continue ahead')
+            if align_res == ScTargetAlignReturn.Disengage or self._sc_disengage_active:
+                # The background OCR only reports a candidate. The owner
+                # independently observes a fresh forward marker and status.
+                off = self.get_compass_target_offset()
+                self._sc_approach_guard.confirm_drop(read_status(self.status.file_path), off)
+                self.stop_sco_monitoring()
+                self.ap_ckb('log+vce', 'Disengage Supercruise')
+                self.keys.send('HyperSuperCombination')
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if Path(self.jn.get_latest_log()) != journal:
+                        raise ApproachStop('journal changed during SC transition')
+                    if exact_station_exit(journal, journal_offset, self._sc_approach_guard.destination):
+                        if not read_status(self.status.file_path)['Flags'] & FlagsSupercruise:
+                            break
+                    sleep(.2)
+                else:
+                    raise ApproachStop('exact station SC exit timeout')
+                break
+        align_failed = False
+        # Disable the SC-only observation fence before normal-space docking.
+        self._sc_approach_guard = None
+
+        # if no error, we must have gotten disengage
+        if not align_failed and do_docking:
+            sleep(4)  # wait for the journal to catch up
+
+            # Check if this is a target we cannot dock at
+            skip_docking = False
+            if not self.jn.ship_state()['has_adv_dock_comp'] and not self.jn.ship_state()['has_std_dock_comp']:
+                self.ap_ckb('log', "Skipping docking. No Docking Computer fitted.")
+                skip_docking = True
+
+            if not self.jn.ship_state()['SupercruiseDestinationDrop_type'] is None:
+                if (self.jn.ship_state()['SupercruiseDestinationDrop_type'].startswith("$USS_Type")
+                        # Bulk Cruisers
+                        or "-class Cropper" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                        or "-class Hauler" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                        or "-class Reformatory" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                        or "-class Researcher" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                        or "-class Surveyor" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                        or "-class Traveller" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                        or "-class Tanker" in self.jn.ship_state()['SupercruiseDestinationDrop_type']):
+                    self.ap_ckb('log', "Skipping docking. No docking privilege at MegaShips.")
+                    skip_docking = True
+
+            if not skip_docking:
+                # go into docking sequence
+                self.dock()
+                self.ap_ckb('log+vce', "Docking complete; station services pending confirmation")
+                self.update_ap_status("Docking Complete")
+            else:
+                self.set_throttle_0()
+        else:
+            self.vce.say("Exiting Supercruise, setting throttle to zero")
+            self.set_throttle_0()  # make sure we don't continue to land
+            self.ap_ckb('log', "Supercruise dropped, terminating SC Assist")
+
+        self.ap_ckb('log+vce', "Supercruise Assist complete")
+
+    def _sc_assist_legacy_nonstation(self, scr_reg, do_docking=False):
         """ Supercruise Assist loop to travel to target in system and perform autodock.
         """
         logger.debug("Entered sc_assist")
@@ -3236,7 +3408,7 @@ class EDAutopilot:
             if not skip_docking:
                 # go into docking sequence
                 self.dock()
-                self.ap_ckb('log+vce', "Docking complete, refueled, repaired and re-armed")
+                self.ap_ckb('log+vce', "Docking complete; station services pending confirmation")
                 self.update_ap_status("Docking Complete")
             else:
                 self.set_throttle_0()

@@ -881,6 +881,16 @@ class APGui:
     def load_settings(self):
         self.ed_ap.load_ship_configs()
 
+    def open_archive_diagnostics(self):
+        # Launches a separate offline picker; no autopilot, capture or input calls.
+        from edap_archive_diagnostics import launch_gui_process
+        launch_gui_process()
+
+    def open_trade_loop_launcher(self):
+        # Launches the standalone two-system autonomous trade loop controller.
+        from edap_trade_loop import launch_gui_process
+        launch_gui_process()
+
     def open_help(self):
         # Determine the active Tab
         tab_text = self._nb.tab(self._nb.select(), "text")
@@ -1417,6 +1427,10 @@ class APGui:
         btn_restart.grid(row=3, column=0, padx=2, pady=2, sticky=tk.W)
         btn_exit = ttk.Button(blk_file_actions, text="Exit", command=self.close_window)
         btn_exit.grid(row=4, column=0, padx=2, pady=2, sticky=tk.W)
+        ttk.Button(blk_file_actions, text="Archive Diagnostics (Offline)",
+                   command=self.open_archive_diagnostics).grid(row=5, column=0, padx=2, pady=2, sticky=tk.W)
+        ttk.Button(blk_file_actions, text="Two-System Trade Loop",
+                   command=self.open_trade_loop_launcher).grid(row=6, column=0, padx=2, pady=2, sticky=tk.W)
 
         # Help Actions
         blk_help_actions = ttk.LabelFrame(page2, text="Help Actions", padding=(10, 5))

@@ -474,6 +474,10 @@ class EDWayPoint:
             self.ap_ckb('log+vce', "No Waypoint file loaded. Exiting Waypoint Assist.")
             return
 
+        if getattr(self.ap, '_station_services_pending', False):
+            self.ap_ckb('log+vce', 'Waypoint stopped: station services need independent confirmation before restart.')
+            return
+
         self.step = 0  # start at first waypoint
         self.ap_ckb('log', "Waypoint file: " + str(Path(self.filename).name))
         self.reset_stats()
@@ -664,6 +668,10 @@ class EDWayPoint:
 
                     # Jump to the station by name
                     res = self.ap.supercruise_to_station(scr_reg, next_wp_station)
+                    if res is not True or getattr(self.ap, '_station_services_pending', False):
+                        self.ap_ckb('log+vce', 'Waypoint stopped: arrival or station services require independent confirmation.')
+                        _abort = True
+                        break
                     sleep(1)  # Allow status log to update
                     continue
                 else:

@@ -1,0 +1,87 @@
+{
+  "schema_version": "edap.trade-loop-route.v1",
+  "route_name": "Universal Two-System Orbital Trade Loop (Template)",
+  "ship": {
+    "ship_type": "auto",
+    "cargo_capacity": "auto",
+    "min_fuel_tons": 8.0,
+    "require_adc": true,
+    "require_sca": true,
+    "ship_id": null,
+    "ship_ident": null,
+    "hud_profile_id": null
+  },
+  "outbound": {
+    "origin": {
+      "system": "System A",
+      "system_address": 100000000001,
+      "station": "Station A Orbital",
+      "market_id": 3200000001,
+      "body_id": null
+    },
+    "destination": {
+      "system": "System B",
+      "system_address": 100000000002,
+      "station": "Station B Orbital",
+      "market_id": 3200000002,
+      "body_id": null
+    },
+    "order": {
+      "commodity": "cobalt",
+      "display_name": "Кобальт",
+      "amount": "full",
+      "max_buy_price": 11000,
+      "min_sell_price": 12500,
+      "min_profit_per_ton": 500
+    },
+    "max_hops": 2
+  },
+  "return_leg": {
+    "origin": {
+      "system": "System B",
+      "system_address": 100000000002,
+      "station": "Station B Orbital",
+      "market_id": 3200000002,
+      "body_id": null
+    },
+    "destination": {
+      "system": "System A",
+      "system_address": 100000000001,
+      "station": "Station A Orbital",
+      "market_id": 3200000001,
+      "body_id": null
+    },
+    "order": {
+      "commodity": "agronomictreatment",
+      "display_name": "Средство очистки почвы",
+      "amount": "full",
+      "max_buy_price": 5500,
+      "min_sell_price": 6200,
+      "min_profit_per_ton": 300
+    },
+    "max_hops": 2
+  },
+  "limits": {
+    "cycles": 1,
+    "max_runtime_seconds": 14400,
+    "credit_reserve": 20000000,
+    "service_budget_per_dock": 100000,
+    "dock_queue_timeout_s": 240,
+    "undock_queue_timeout_s": 240,
+    "jump_timeout_s": 240,
+    "sc_approach_timeout_s": 1800,
+    "max_approach_steps": 6,
+    "max_trade_receipt_wait_s": 20.0,
+    "max_status_age_s": 3.0
+  },
+  "safety": {
+    "emergency_stop_hotkey": "end",
+    "stop_on_takeover": true,
+    "stop_on_interdiction": true,
+    "stop_on_hull_drop": true,
+    "stop_on_heat_warning": true,
+    "allow_occlusion_bypass": false,
+    "require_calibrated_hud": true,
+    "dry_run": false
+  }
+}
