@@ -465,6 +465,39 @@ def cmd_stop_active(
     }
 
 
+def cmd_exit_game(*, active_file: Path = ACTIVE_RUN_FILE, timeout_s: float = 30.0) -> dict:
+    """Request a normal Windows WM_CLOSE on the game window without focusing or terminating any process."""
+    import win32con
+    import win32gui
+    import win32process
+    from trade_loop_live_adapter import _find_game_window, read_live_game_snapshot
+
+    if _read_active_run(active_file):
+        return {"ok": False, "error": "stop_autopilot_first"}
+    hwnd, _ = _find_game_window()
+    if not hwnd:
+        return {"ok": True, "closed": True}
+    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    snap = read_live_game_snapshot()
+    if (
+        snap.in_danger
+        or snap.interdicted
+        or snap.overheating
+        or snap.gui_focus
+        or not snap.in_main_ship
+        or _find_game_window()[0] != hwnd
+        or _read_active_run(active_file)
+    ):
+        return {"ok": False, "error": "unsafe_exit_state"}
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        if not _is_pid_alive(pid):
+            return {"ok": True, "closed": True}
+    return {"ok": False, "closed": False, "error": "normal_close_not_confirmed"}
+
+
 def _diagnose_halt_reason(status: str, reason: str) -> dict:
     """Map a run status/reason to likely root-cause files, symbols, and agent repair steps."""
     r = str(reason or "").lower()
@@ -1245,6 +1278,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ir.add_argument("--frames-out", default=None, help="Папка для извлечённых PNG кадров")
     p_ir.add_argument("--no-live-game", action="store_true", help="Не читать текущий Status.json игры")
 
+    p_exit = sub.add_parser("exit-game", help="Штатно закрыть игру после остановки автопилота (WM_CLOSE)")
+    _add_json(p_exit)
+    p_exit.add_argument("--yes", "--confirm-live", dest="confirm_live", action="store_true")
+    p_cancel = sub.add_parser("cancel-jump", help="Остановить автопилот и отменить активную зарядку FSD до отсчёта")
+    _add_json(p_cancel)
+    p_cancel.add_argument("--yes", "--confirm-live", dest="confirm_live", action="store_true")
+
     p_stop = sub.add_parser("stop", help="Мягко остановить активный фоновый live-запуск (CLI или GUI)")
     _add_json(p_stop)
     p_stop.add_argument("--wait", type=float, default=10.0, help="Ждать завершения процесса до N сек (0 — не ждать)")
@@ -1384,6 +1424,16 @@ def main(argv: list[str] | None = None) -> int:
                 include_live_game=not bool(args.no_live_game),
             )
             return _emit(out, _format_inspect_run, as_json=as_json)
+
+        if args.cmd == "exit-game":
+            return _emit(cmd_exit_game() if args.confirm_live else {"ok": False, "error": "exit-game requires --yes"}, print, as_json=as_json)
+        if args.cmd == "cancel-jump":
+            if not args.confirm_live:
+                out = {"ok": False, "error": "cancel-jump requires --yes"}
+            else:
+                from trade_loop_live_adapter import cancel_fsd_charge
+                out = cancel_fsd_charge(stop_owner=lambda: cmd_stop_active(wait_s=3.0, reason="cli_cancel_jump"))
+            return _emit(out, print, as_json=as_json)
 
         if args.cmd == "stop":
             out = cmd_stop_active(wait_s=float(args.wait))

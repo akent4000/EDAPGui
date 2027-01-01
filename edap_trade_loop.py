@@ -307,7 +307,7 @@ def cmd_discover_routes(
         current_pair_market_ids=(route.outbound.origin.market_id, route.outbound.destination.market_id),
         cargo_capacity=snap.cargo_capacity,
         spendable_credits=spendable,
-        laden_jump_range_ly=snap.max_jump_range_ly or 22.0,
+        laden_jump_range_ly=snap.laden_jump_range_ly,
         fuel_capacity=snap.fuel_capacity,
         max_fuel_per_jump=snap.max_fuel_per_jump,
         min_fuel_tons=route.ship.min_fuel_tons,

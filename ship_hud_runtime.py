@@ -1108,6 +1108,22 @@ def inspect_market_modal(
     heading_ok, _, _ = verify_ui_label_ocr(
         v["heading"].text, v["heading"].confidence, heading_label, _UI_MARKET_HEADINGS, min_conf=0.75, min_margin=12.0
     )
+    # The modal dims the station header behind it. Never override a confident
+    # conflicting name. A second read must match the full station exactly.
+    if heading_ok and not station_ok and 0 <= v["station"].confidence < 0.80:
+        left, top, right, bottom = scale_rect(mm["station"], (ih, iw), base_hw)
+        pad = round(12 * iw / base_hw[1])
+        header = _crop(img, (max(0, left - pad), top, right, bottom))
+        if header.size:
+            bright = cv2.convertScaleAbs(header, alpha=3.0)
+            retry = ocr_batch([cv2.resize(bright, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)])
+            if retry and len(retry) == 1:
+                alt = retry[0]
+                out["evidence"]["station_alt"] = asdict(alt)
+                station_ok = (
+                    verify_station_name_ocr(alt.text, alt.confidence, expected_station, min_conf=0.90)
+                    and normalize_ui_text(alt.text) == normalize_ui_text(expected_station)
+                )
 
     item_ok, item_reason, item_debug = verify_commodity_ocr(
         v["item"].text,
@@ -1277,6 +1293,31 @@ def inspect_market_modal(
 
     out.update(verified=True, quantity=qty_val, quantity_max=amount[1], unit=unit, total=total, reason="ok")
     return out
+
+
+def detect_centered_dashed_jump_target(img):
+    """Require a HUD-sized dashed ring close to the nose, independent of YOLO."""
+    h, w = img.shape[:2]
+    scale = h / 1600
+    half = round(195 * scale)
+    if half < 60 or min(w, h) < 2 * half:
+        return False
+    roi = img[h//2-half:h//2+half, w//2-half:w//2+half]
+    b, g, r = cv2.split(cv2.resize(roi, (390, 390)))
+    mask = ((r > 85) & (g > 48) & (g < r) & (b < 100)).astype(np.uint8)
+    ring = cv2.circle(np.zeros((129, 129), np.uint8), (64, 64), 60, 1, 3)
+    _, _, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(mask, ring, cv2.TM_CCORR))
+    x, y = x + 64, y + 64
+    if np.hypot(x - 195, y - 195) > 115:
+        return False
+    yy, xx = np.nonzero(mask)
+    on_ring = np.abs(np.hypot(xx-x, yy-y) - 60) <= 3
+    angles = np.arctan2(yy[on_ring]-y, xx[on_ring]-x)
+    sectors = np.histogram(angles, bins=180, range=(-np.pi, np.pi))[0] > 0
+    gaps = (~sectors) & np.roll(sectors, 1)
+    return bool(11 <= gaps.sum() <= 24 and 65 <= sectors.sum() <= 135
+                and np.all(sectors.reshape(4, 45).sum(axis=1) >= 5)
+                and (sectors.reshape(4, 45).sum(axis=1) >= 20).sum() >= 3)
 
 
 def detect_info_banner_obscured(
@@ -1610,6 +1651,31 @@ def detect_sc_target_obscured_banner(
         ):
             return True, obs.text
     return False, ""
+
+
+def read_scoop_hud(img, ocr_batch):
+    """Return corroborated heat percent and optional displayed kg/s on the active scoop HUD."""
+    h, w = img.shape[:2]
+    def region(rect):
+        return _crop(img, scale_rect(rect, (h, w), BASE_HW))
+    crops = [cv2.resize(region(rect), None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+             for rect in ((1418,552,1470,580), (1414,550,1474,580), (1416,588,1500,618))]
+    observations = ocr_batch(crops)
+    if not observations or len(observations) != 3:
+        return None, None
+    heats = {int(m[1]) for obs in observations[:2] if 0.9 <= obs.confidence <= 1
+             and (m := re.fullmatch(r"(\d{1,3})\s*%", obs.text.strip()))}
+    heat = next(iter(heats)) if len(heats) == 1 else None
+    # The red bar is about 93 px wide at 100% on the 1280x800 capture.
+    b, g, r = cv2.split(region((1102,560,1414,568)).astype(np.int16))
+    red = ((r > 110) & (r > g * 1.6) & (r > b * 1.6)).mean(axis=0) >= 0.35
+    bar_pct = 100 * red.sum() / (w * 93 / 1280)
+    if heat is None or not 1 <= heat <= 150 or abs(heat-bar_pct) > 6:
+        return None, None
+    obs = observations[2]
+    match = re.fullmatch(r"(\d{1,4}(?:[.,]\d{1,2})?)\s*/[сc]", obs.text.strip())
+    rate = float(match[1].replace(",", ".")) if match and 0.90 <= obs.confidence <= 1 else None
+    return heat, rate
 
 
 def star_ahead_coverage(img: np.ndarray, *, center_only: bool = False) -> float:

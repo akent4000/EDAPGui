@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Callable
@@ -34,11 +35,13 @@ from EDAP_data import (
     FlagsFsdJump,
     FlagsFsdMassLocked,
     FlagsHasLatLong,
+    FlagsHardpointsDeployed,
     FlagsInMainShip,
     FlagsIsInDanger,
     FlagsLanded,
     FlagsLandingGearDown,
     FlagsOverHeating,
+    FlagsScoopingFuel,
     FlagsSupercruise,
 )
 from night_docking_guard import DockingStop, RangeGate, RangeSample, wait_request_receipt
@@ -74,6 +77,30 @@ DEFAULT_GRAPHICS_DIR = Path.home() / "AppData" / "Local" / "Frontier Development
 
 SCOOPABLE_STAR_CLASSES: frozenset[str] = frozenset({"O", "B", "A", "F", "G", "K", "M"})
 
+# Official Elite Dangerous Fuel Scoop max intake rates (kg/s) by (size 1..8, class 1=E..5=A)
+_FUEL_SCOOP_RATES_KG_S: dict[tuple[int, int], float] = {
+    (1, 1): 18.0, (1, 2): 24.0, (1, 3): 30.0, (1, 4): 36.0, (1, 5): 42.0,
+    (2, 1): 32.0, (2, 2): 43.0, (2, 3): 54.0, (2, 4): 64.0, (2, 5): 75.0,
+    (3, 1): 75.0, (3, 2): 101.0, (3, 3): 126.0, (3, 4): 151.0, (3, 5): 176.0,
+    (4, 1): 147.0, (4, 2): 196.0, (4, 3): 245.0, (4, 4): 294.0, (4, 5): 343.0,
+    (5, 1): 247.0, (5, 2): 330.0, (5, 3): 412.0, (5, 4): 494.0, (5, 5): 577.0,
+    (6, 1): 376.0, (6, 2): 502.0, (6, 3): 627.0, (6, 4): 752.0, (6, 5): 878.0,
+    (7, 1): 534.0, (7, 2): 712.0, (7, 3): 889.0, (7, 4): 1067.0, (7, 5): 1245.0,
+    (8, 1): 720.0, (8, 2): 960.0, (8, 3): 1200.0, (8, 4): 1440.0, (8, 5): 1680.0,
+}
+
+
+def _fuel_scoop_limit_kg_s(module_items: list[str] | tuple[str, ...] | set[str]) -> float | None:
+    """Resolve max Fuel Scoop intake rate (kg/s) for any Elite Dangerous scoop module (1E..8A)."""
+    best: float | None = None
+    for item in module_items:
+        m = re.search(r"int_fuelscoop_size([1-8])_class([1-5])", str(item).casefold())
+        if m:
+            rate = _FUEL_SCOOP_RATES_KG_S.get((int(m.group(1)), int(m.group(2))))
+            if rate is not None and (best is None or rate > best):
+                best = rate
+    return best
+
 
 def is_scoopable_star_class(star_class: str) -> bool:
     """Return True if Elite journal StarClass is a KGBFOAM scoopable main-sequence/giant star."""
@@ -81,6 +108,73 @@ def is_scoopable_star_class(star_class: str) -> bool:
     if not s:
         return False
     return s in SCOOPABLE_STAR_CLASSES or s.split("_", 1)[0] in SCOOPABLE_STAR_CLASSES
+
+
+def space_alignment_axes(pit, yaw, pitch_rate, yaw_rate, roll_rate, can_roll, *, behind=False, cap=1.3):
+    """Concurrent flight controls for free space only, with bounded bank near the rim."""
+    from smooth_alignment_candidate import compute_situational_roll
+    if not (math.isfinite(pit) and math.isfinite(yaw)):
+        raise LoopHalt("invalid_space_alignment_angles")
+    axes = {}
+    if abs(pit) > 2 or behind:
+        axes["PitchUpButton" if pit >= 0 else "PitchDownButton"] = min(
+            cap, max(0.35 if behind else 0.07, abs(pit)*0.72/pitch_rate))
+    if abs(yaw) > 2:
+        axes["YawRightButton" if yaw > 0 else "YawLeftButton"] = min(cap, max(0.07, abs(yaw)*0.72/yaw_rate))
+    bank = compute_situational_roll(pit, yaw, behind) if can_roll else 0
+    if bank:
+        axes["RollRightButton" if bank > 0 else "RollLeftButton"] = min(cap, 0.85, max(0.15, abs(yaw)*0.55/roll_rate))
+    return axes
+
+
+def scoop_control(samples, limit_kg_s=None):
+    """Samples are (monotonic seconds, heat %, fuel tonnes, displayed kg/s).
+    Estimate heat slope and acceleration over two adjacent time windows.
+    """
+    t, heat, fuel, rate = samples[-1]
+    if heat >= 82:
+        return "clear", heat
+    if heat >= 75:
+        return "retreat", heat
+    if len(samples) < 5:
+        return "hold", heat
+    a, b = samples[-5], samples[-3]
+    dt1, dt2 = b[0]-a[0], t-b[0]
+    if not (1.5 <= dt1 <= 4 and 1.5 <= dt2 <= 4):
+        return "hold", heat
+    v0, v1 = (b[1]-a[1])/dt1, (heat-b[1])/dt2
+    accel = 2*(v1-v0)/(dt1+dt2)
+    forecast = heat + 5*max(v1, 0) + 12.5*max(accel, 0)
+    if forecast >= 78:
+        return "retreat", forecast
+    observed = (fuel-a[2])*1000/(t-a[0])
+    if (forecast > 68 or rate is None or rate <= 0 or observed <= 0
+            or abs(observed-rate) > max(8, rate*0.25)
+            or (limit_kg_s and rate >= limit_kg_s * 0.985)):
+        return "hold", forecast
+    return "advance", forecast
+
+
+def _arrival_star_class(records, system, address):
+    """FSDTarget can already refer to the NEXT star on arrival."""
+    arrival = None
+    for rec in reversed(records):
+        ev = rec.data
+        kind = ev.get("event")
+        if kind in ("Location", "Shutdown", "LoadGame"):
+            return ""
+        if kind == "FSDJump":
+            if arrival is not None or not address or ev.get("SystemAddress") != address or ev.get("StarSystem") != system:
+                return ""
+            arrival = ev
+            if ev.get("StarClass"):
+                return str(ev["StarClass"])
+        elif kind == "StartJump" and arrival is not None:
+            if (ev.get("JumpType") == "Hyperspace" and ev.get("SystemAddress") == address
+                    and ev.get("StarSystem") == system):
+                return str(ev.get("StarClass") or "")
+            return ""
+    return ""
 
 
 def _cursor_dict(c: Cursor) -> dict:
@@ -110,6 +204,54 @@ def _read_stable_json(path: Path, retries: int = 4) -> dict:
             last_err = exc
         time.sleep(0.03)
     raise LoopHalt(f"failed_stable_json_read({path.name}): {last_err}")
+
+
+def cancel_fsd_charge(journal_dir=DEFAULT_JOURNAL_DIR, *, keys=None, stop_owner=None, timeout=3.0):
+    """Cancel only an observed, still active FSD charge. Never retry a toggle."""
+    from EDAP_data import Flags2FsdHyperdriveCharging
+
+    def sample():
+        st = _read_stable_json(Path(journal_dir) / "Status.json")
+        flags = st.get("Flags")
+        if type(flags) is not int or not flags & FlagsInMainShip or flags & (FlagsDocked | FlagsFsdJump):
+            raise LoopHalt("cannot_cancel_outside_ship_or_during_countdown")
+        if st.get("GuiFocus") != 0 or not _find_game_window()[1]:
+            raise LoopHalt("cancel_requires_foreground_cockpit")
+        if not flags & FlagsFsdCharging:
+            return None
+        hyper = bool(st.get("Flags2", 0) & Flags2FsdHyperdriveCharging)
+        if not hyper and (flags & FlagsSupercruise or "Flags2" not in st):
+            raise LoopHalt("ambiguous_fsd_charge")
+        return ("HyperSuperCombination" if hyper else "Supercruise", st.get("Destination"), bool(flags & FlagsSupercruise))
+
+    before = sample()
+    if before is None:
+        return {"ok": True, "cancelled": False, "reason": "not_charging"}
+    if stop_owner and stop_owner().get("active"):
+        raise LoopHalt("autopilot_still_active")
+    if keys is None:
+        from EDKeys import EDKeys
+        keys = EDKeys(lambda *args: None)
+        keys.activate_window = False
+    if not keys.keys.get(before[0]) or not keys.keys.get("SetSpeedZero"):
+        raise LoopHalt("missing_cancel_keybinding")
+    if sample() != before:
+        raise LoopHalt("charge_changed_before_stop")
+    keys.send("SetSpeedZero", hold=0.1)
+    if sample() != before:
+        raise LoopHalt("charge_changed_before_cancel")
+    keys.send(before[0], hold=0.1)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        st = _read_stable_json(Path(journal_dir) / "Status.json")
+        flags = st.get("Flags")
+        if (type(flags) is not int or flags & FlagsFsdJump
+                or bool(flags & FlagsSupercruise) != before[2]):
+            raise LoopHalt("jump_started_during_cancel")
+        if not flags & FlagsFsdCharging and not st.get("Flags2", 0) & Flags2FsdHyperdriveCharging:
+            return {"ok": True, "cancelled": True, "binding": before[0]}
+    raise LoopHalt("fsd_cancel_unconfirmed")
 
 
 def _parse_planetary_altitude(status: dict) -> tuple[bool, float | None, bool]:
@@ -339,8 +481,7 @@ def read_live_game_snapshot(
     fsd_mod = next((m for m in modules if isinstance(m, dict) and m.get("Slot") == "FrameShiftDrive"), {})
     max_fuel_per_jump = float(fsd_mod.get("MaxFuelPerJump") or 8.0)
     max_jump_range_ly = float(loadout.get("MaxJumpRange") or 0.0)
-    last_jump_ev = next((r.data for r in reversed(records) if r.data.get("event") == "FSDJump"), None)
-    last_star_class = str((last_jump_ev or {}).get("StarClass") or "")
+    last_star_class = _arrival_star_class(records, system, system_addr)
 
     ship_type = str(loadout.get("Ship") or load_game.get("Ship") or "").casefold()
     ship_id = int(loadout.get("ShipID", load_game.get("ShipID", -1)))
@@ -379,6 +520,72 @@ def read_live_game_snapshot(
 
     dest_obj = status.get("Destination") or {}
     dest_sys_addr = int(dest_obj.get("System") or 0) or None
+    departure = None
+    if (last_undocked_market_id and not cargo_count and not inv_map and dest_sys_addr
+            and dest_obj.get("Body") == 0 and last_loc.get("event") == "Undocked"
+            and not flags & (FlagsFsdCharging | FlagsFsdJump | FlagsFsdCooldown |
+                             FlagsHardpointsDeployed | FlagsCargoScoopDeployed | FlagsSupercruise)):
+        source = next((e for e in reversed(loc_events[:-1]) if e.get("event") in
+                       ("Docked", "Location", "FSDJump")), {})
+        lock = next((r.data for r in reversed(records) if r.data.get("event") in
+                     ("FSDTarget", "StartJump", "SupercruiseEntry", "FSDJump", "Docked",
+                      "UnderAttack", "HullDamage", "Interdicted", "Died", "ShieldState")), {})
+        nav_path = journal_dir / "NavRoute.json"
+        if (source.get("event") == "Docked" and source.get("MarketID") == last_undocked_market_id
+                and source.get("SystemAddress") == system_addr and source.get("StationName")
+                and source["StationName"] == last_loc.get("StationName")
+                and lock.get("event") == "FSDTarget" and lock.get("SystemAddress") == dest_sys_addr
+                and lock.get("Name") == dest_obj.get("Name") and nav_path.is_file()):
+            nodes = _read_stable_json(nav_path).get("Route") or []
+            if (len(nodes) >= 2 and nodes[0].get("SystemAddress") == system_addr
+                    and nodes[0].get("StarSystem") == system and nodes[1].get("SystemAddress") == dest_sys_addr
+                    and nodes[1].get("StarSystem") == lock["Name"]):
+                departure = StationEndpoint(system, system_addr, source["StationName"], last_undocked_market_id)
+
+    star_exit = False
+    if not docked and last_loc.get("event") == "FSDJump" and not flags & FlagsSupercruise:
+        exit_ev = next((r.data for r in reversed(records) if r.data.get("event") in (
+            "SupercruiseExit", "SupercruiseEntry", "FSDJump", "StartJump", "HullDamage",
+            "HeatDamage", "UnderAttack", "Interdicted", "Died", "ShieldState")), {})
+        star_exit = (exit_ev.get("event") == "SupercruiseExit" and exit_ev.get("BodyType") == "Star"
+                     and exit_ev.get("BodyID") == 0 and exit_ev.get("SystemAddress") == system_addr
+                     and exit_ev.get("StarSystem") == system and exit_ev.get("Body") == system)
+    if (last_undocked_market_id and not cargo_count and not inv_map and dest_sys_addr
+            and dest_obj.get("Body") == 0 and last_loc.get("event") == "FSDJump"
+            and (flags & FlagsSupercruise or star_exit) and last_star_class
+            and not flags & (FlagsFsdCharging | FlagsFsdJump | FlagsFsdCooldown | FlagsCargoScoopDeployed)):
+        # A previous jump is already committed. Match the flown route prefix
+        # against journal arrivals since undocking, then verify the next lock.
+        undock_idx = max(i for i, ev in enumerate(loc_events) if ev.get("event") == "Undocked")
+        flown = loc_events[undock_idx+1:]
+        origin = loc_events[undock_idx-1] if undock_idx else {}
+        # A replot in an intermediate system starts a new NavRoute prefix.
+        # Require the journal replot between that arrival and the next jump.
+        flight = [origin, *flown]
+        jumps_since_plot = 0
+        for rec in reversed(records):
+            if rec.data is last_undock_ev:
+                break
+            if rec.data.get("event") == "NavRoute":
+                flight = flight[-(jumps_since_plot+1):]
+                break
+            if rec.data.get("event") == "FSDJump":
+                jumps_since_plot += 1
+        nav_path = journal_dir / "NavRoute.json"
+        nodes = (_read_stable_json(nav_path).get("Route") or []) if nav_path.is_file() else []
+        lock = next((r.data for r in reversed(records) if r.data.get("event") in
+                     ("FSDTarget", "UnderAttack", "HullDamage", "HeatDamage", "Interdicted", "Died", "ShieldState")
+                     or (r.data.get("event") == "StartJump" and r.data.get("JumpType") != "Supercruise")), {})
+        if (origin.get("event") == "Docked" and origin.get("MarketID") == last_undocked_market_id
+                and origin.get("StationName") == last_undock_ev.get("StationName")
+                and len(nodes) > len(flight) >= 2 and all(e.get("event") == "FSDJump" for e in flown)
+                and all(n.get("SystemAddress") == e.get("SystemAddress") and n.get("StarSystem") == e.get("StarSystem")
+                        for n, e in zip(nodes, flight))
+                and lock.get("event") == "FSDTarget"
+                and lock.get("SystemAddress") == dest_sys_addr == nodes[len(flight)].get("SystemAddress")
+                and lock.get("Name") == dest_obj.get("Name") == nodes[len(flight)].get("StarSystem")
+                and nodes[len(flight)-1].get("StarClass") == last_star_class):
+            departure = StationEndpoint(system, system_addr, origin["StationName"], last_undocked_market_id)
 
     return LiveSnapshot(
         captured_wall=now,
@@ -422,6 +629,10 @@ def read_live_game_snapshot(
         destination_system_address=dest_sys_addr,
         has_fuel_scoop=has_fuel_scoop,
         max_jump_range_ly=max_jump_range_ly,
+        unladen_mass=float(loadout.get("UnladenMass") or 0.0),
+        verified_departure=departure,
+        dropped_at_primary=star_exit,
+        scoop_limit_kg_s=_fuel_scoop_limit_kg_s(module_items),
         last_star_class=last_star_class,
     )
 
@@ -552,6 +763,13 @@ class VirtualTradeLoopPorts:
     def _next_event_id(self, name: str) -> str:
         self.seq += 1
         return f"sim.journal:{self.seq}:{name}"
+
+    def restore_station_menu(self, baseline: LiveSnapshot, guard: Callable) -> LiveSnapshot:
+        current = self.snapshot()
+        guard(current)
+        if current.gui_focus != 0:
+            raise LoopHalt("virtual_station_menu_not_ready")
+        return current
 
     def _cursor(self) -> dict:
         return {"file": "sim.journal", "offset": self.seq * 128, "sequence": self.seq, "anchor": f"a{self.seq}"}
@@ -733,7 +951,7 @@ class VirtualTradeLoopPorts:
             current_pair_market_ids=cur_pair,
             cargo_capacity=snap.cargo_capacity,
             spendable_credits=spendable,
-            laden_jump_range_ly=snap.max_jump_range_ly or 22.0,
+            laden_jump_range_ly=snap.laden_jump_range_ly,
             fuel_capacity=snap.fuel_capacity,
             max_fuel_per_jump=snap.max_fuel_per_jump,
             min_fuel_tons=current_route.ship.min_fuel_tons,
@@ -905,7 +1123,7 @@ class VirtualTradeLoopPorts:
             current_pair_market_ids=cur_pair,
             cargo_capacity=snap.cargo_capacity,
             spendable_credits=spendable,
-            laden_jump_range_ly=snap.max_jump_range_ly or 22.0,
+            laden_jump_range_ly=snap.laden_jump_range_ly,
             fuel_capacity=snap.fuel_capacity,
             max_fuel_per_jump=snap.max_fuel_per_jump,
             min_fuel_tons=current_route.ship.min_fuel_tons,
@@ -1250,6 +1468,30 @@ class LiveTradeLoopPorts:
             return True, self._stop_reason or "stop_requested"
         return False, ""
 
+    def wait_departure_scan(self, baseline: LiveSnapshot, guard: Callable) -> LiveSnapshot:
+        """No input: require fresh cargo scan evidence and cleared danger before preflight."""
+        cursor = Cursor(**baseline.cursor)
+        deadline = time.monotonic() + 15
+        self.log("[AUTO] Waiting for cargo scan evidence before empty relocation")
+        while time.monotonic() < deadline:
+            current = self.snapshot()
+            guard(current)
+            if (not current.verified_departure or current.verified_departure != baseline.verified_departure
+                    or current.hull_pct < baseline.hull_pct or current.gui_focus
+                    or current.overheating or current.interdicted):
+                raise LoopHalt("unsafe_departure_during_scan")
+            batch = read_events(self.journal_dir, cursor, max_records=200)
+            if batch.capped or batch.pending_line or batch.cursor.file != cursor.file:
+                raise LoopHalt("unsettled_journal_during_scan")
+            if any(r.data.get("event") in ("UnderAttack", "ShieldState", "HullDamage", "Interdicted", "Died")
+                   for r in batch.records):
+                raise LoopHalt("hazard_during_departure_scan")
+            if not current.in_danger and any(r.data.get("event") == "Scanned" and
+                    r.data.get("ScanType") == "Cargo" for r in batch.records):
+                return current
+            time.sleep(0.35)
+        raise LoopHalt("departure_scan_unconfirmed")
+
     def _ensure_ap(self):
         if self._ap is None:
             from ED_AP import EDAutopilot
@@ -1581,7 +1823,7 @@ class LiveTradeLoopPorts:
             current_pair_market_ids=cur_pair,
             cargo_capacity=snap.cargo_capacity,
             spendable_credits=spendable,
-            laden_jump_range_ly=snap.max_jump_range_ly or 22.0,
+            laden_jump_range_ly=snap.laden_jump_range_ly,
             fuel_capacity=snap.fuel_capacity,
             max_fuel_per_jump=snap.max_fuel_per_jump,
             min_fuel_tons=current_route.ship.min_fuel_tons,
@@ -1649,6 +1891,26 @@ class LiveTradeLoopPorts:
                 rare=bool(it.get("rare", False)),
             )
         return out or None
+
+    def restore_station_menu(self, baseline: LiveSnapshot, guard: Callable) -> LiveSnapshot:
+        """Cancel an open station dialog on restart without selecting any action."""
+        ap = self._ensure_ap()
+        for attempt in range(5):
+            current = self.snapshot()
+            guard(current)
+            if (not current.docked or not baseline.market_id or current.in_danger
+                    or current.market_id != baseline.market_id or current.ship_id != baseline.ship_id
+                    or current.hull_pct < baseline.hull_pct or current.balance != baseline.balance
+                    or current.cargo_count != baseline.cargo_count or current.cargo_items != baseline.cargo_items):
+                raise LoopHalt("station_menu_recovery_state_changed")
+            if current.gui_focus == 0:
+                self._reset_market_ui_state()
+                self.log("Station quick menu restored on restart")
+                return current
+            if current.gui_focus != 5 or attempt == 4:
+                raise LoopHalt(f"station_menu_recovery_failed(gui_focus={current.gui_focus})")
+            ap.keys.send("UI_Back")
+            time.sleep(0.55)
 
     def _reset_market_ui_state(self) -> None:
         self._market_session_id = None
@@ -2149,6 +2411,8 @@ class LiveTradeLoopPorts:
             return tuple(str(r.get("StarSystem", "")) for r in nr.get("Route", []) if isinstance(r, dict))
 
         existing = _read_nav_systems()
+        if snap.supercruise and snap.verified_departure and existing.count(snap.system) == 1:
+            existing = existing[existing.index(snap.system):]
         if (
             len(existing) >= 2
             and existing[0].casefold() == snap.system.casefold()
@@ -2588,6 +2852,10 @@ class LiveTradeLoopPorts:
                 ap.keys.send("SetSpeedZero", repeat=2)
                 raise LoopHalt("supercruise_entry_timeout_for_occlusion_bypass", status="UNCERTAIN_NEEDS_REVIEW")
 
+        # A star behind the target must not be treated as an ordinary planet.
+        before = self._assert_safe_supercruise("before_occlusion_acceleration")
+        if int(before.get("Flags", 0)) & FlagsScoopingFuel:
+            raise LoopHalt("still_scooping_before_bypass")
         # Bounded Supercruise escape leg away from planet limb
         self.log(f"Flying Supercruise bypass leg for {leg_seconds:.0f}s to clear planet occlusion...")
         ap.keys.send("SetSpeed100", hold=0.10)
@@ -2608,6 +2876,8 @@ class LiveTradeLoopPorts:
                 cfl = int(st_c.get("Flags", 0))
                 if not (cfl & FlagsSupercruise):
                     raise LoopHalt("dropped_from_supercruise_during_occlusion_bypass", status="BLOCKED")
+                if cfl & FlagsScoopingFuel:
+                    raise LoopHalt("entered_corona_during_occlusion_bypass")
                 if (cfl & FlagsHasLatLong):
                     alt = st_c.get("Altitude")
                     if isinstance(alt, (int, float)) and alt < 150_000:
@@ -2746,6 +3016,7 @@ class LiveTradeLoopPorts:
             self.log(f"Aligning ship to hyperspace target: {next_system} (attempt {attempt + 1}/{max_attempts})...")
             aligned_ok = False
             compass_only_unconfirmed = False
+            bypass_dashed = False
             normal_retries = 0
             transient_waits = 0
             while True:
@@ -2780,13 +3051,23 @@ class LiveTradeLoopPorts:
                 if (
                     abort_info is not None
                     and (time.monotonic() - abort_info[0]) <= 3.0
-                    and abort_info[1] == "unconfirmed_forward_target"
+                    and abort_info[1] in ("unconfirmed_forward_target", "compass_target_disagreement")
                     and abort_info[2] is not None
                     and not abort_info[2].behind
                     and float(abort_info[2].confidence) >= 0.70
                     and abs(float(abort_info[2].pitch)) <= 2.5
                     and abs(float(abort_info[2].yaw)) <= 2.5
                 ):
+                    if abort_info[1] == "compass_target_disagreement":
+                        # A conflicting detector never authorizes a jump. Require
+                        # two independent captures of the dashed target to bypass.
+                        if all(shr.detect_centered_dashed_jump_target(self._capture_bgr()[0]) for _ in range(2)):
+                            bypass_dashed = True
+                            break
+                        if normal_retries >= 2:
+                            break
+                        normal_retries += 1
+                        continue
                     self.log(
                         f"Compass centered on {next_system} "
                         f"(pit={abort_info[2].pitch:+.1f}, yaw={abort_info[2].yaw:+.1f}, conf={abort_info[2].confidence:.2f}) "
@@ -2804,6 +3085,19 @@ class LiveTradeLoopPorts:
                 )
                 time.sleep(0.45)
 
+            if bypass_dashed:
+                fresh = self.snapshot()
+                state = _read_stable_json(self.journal_dir / "Status.json")
+                target = state.get("Destination") or {}
+                if (attempt >= len(bypass_legs) or self.should_stop()[0] or not fresh.foreground
+                        or fresh.docked or fresh.gui_focus or not fresh.in_main_ship or fresh.in_danger
+                        or fresh.interdicted or fresh.overheating or fresh.hull_pct < snap.hull_pct
+                        or int(state.get("Flags", 0)) & (FlagsFsdCharging | FlagsFsdJump | FlagsFsdCooldown)
+                        or target.get("Body") != 0 or str(target.get("Name", "")).casefold() != target_cf):
+                    raise LoopHalt("unsafe_dashed_target_bypass")
+                self.log(f"Confirmed dashed ring for {next_system} despite detector disagreement; bypassing")
+                self._bypass_obscured_jump_target(ap, fresh, attempt=attempt, leg_seconds=bypass_legs[attempt])
+                continue
             if not aligned_ok:
                 raise LoopHalt(f"hyperspace_alignment_failed_for_{next_system}")
 
@@ -3003,18 +3297,32 @@ class LiveTradeLoopPorts:
 
         raise LoopHalt(f"hyperspace_jump_exhausted_attempts_{next_system}")
 
-    def _pitch_clear_of_star(self, ap, *, extra_pitch_s: float = 1.6, fly_away_s: float = 6.0) -> None:
+    def _pitch_clear_of_star(
+        self,
+        ap,
+        *,
+        extra_pitch_s: float = 1.6,
+        fly_away_s: float = 6.0,
+        allow_overheating_escape: bool = False,
+    ) -> None:
         """Pitch UP away from any star (including dim Class M/L/T/Y brown dwarfs), then optionally fly clear."""
         from EDAP_data import FlagsSupercruise
 
+        start_hull = self.snapshot().hull_pct
         ap.keys.send("SetSpeedZero", repeat=2)
         ap.speed_demand = None
-        time.sleep(0.35)
+        if allow_overheating_escape and ap.keys.keys.get("DeployHeatSink"):
+            self.log("Emergency thermal star clearance: deploying Heat Sink before pitching away...")
+            ap.keys.send("DeployHeatSink", hold=0.10)
+            time.sleep(0.25)
+        else:
+            time.sleep(0.35)
 
         bgr, _ = self._capture_bgr()
         cov = shr.star_ahead_coverage(bgr)
         sun_up = ap.is_sun_dead_ahead(ap.scrReg)
-        if cov >= 4.0 or sun_up:
+        collecting = bool(int(_read_stable_json(self.journal_dir / "Status.json").get("Flags", 0)) & FlagsScoopingFuel)
+        if cov >= 4.0 or sun_up or collecting or allow_overheating_escape:
             self.log(f"Star ahead (coverage={cov:.1f}%, sun_ahead={sun_up}) — pitching away cleanly (no scooping)")
             pitch_deadline = time.monotonic() + 10.0
             ap.keys.send("PitchUpButton", state=1)
@@ -3031,7 +3339,17 @@ class LiveTradeLoopPorts:
                         break
                     time.sleep(0.15)
                 if extra_pitch_s > 0:
-                    time.sleep(extra_pitch_s)
+                    until = time.monotonic() + (max(3.0, extra_pitch_s) if collecting else extra_pitch_s)
+                    while time.monotonic() < until:
+                        if self.should_stop()[0] or not _find_game_window()[1]:
+                            raise LoopHalt("stop_or_focus_loss_clearing_star", status="STOPPED")
+                        fl_chk = int(_read_stable_json(self.journal_dir / "Status.json").get("Flags", 0))
+                        hazard_mask = FlagsBeingInterdicted | FlagsIsInDanger
+                        if not allow_overheating_escape:
+                            hazard_mask |= FlagsOverHeating
+                        if fl_chk & hazard_mask:
+                            raise LoopHalt("hazard_clearing_star")
+                        time.sleep(0.1)
             finally:
                 ap.keys.send("PitchUpButton", state=0)
 
@@ -3041,6 +3359,7 @@ class LiveTradeLoopPorts:
                 self.log(f"Flying away from star exclusion zone for {fly_away_s:.0f}s at 50% throttle...")
                 ap.keys.send("SetSpeed50", hold=0.10)
                 end_fly = time.monotonic() + fly_away_s
+                hard_end = end_fly + 12.0
                 try:
                     while time.monotonic() < end_fly:
                         stopped, why = self.should_stop()
@@ -3050,7 +3369,17 @@ class LiveTradeLoopPorts:
                         if not fg:
                             raise LoopHalt("game_foreground_lost_flying_clear_of_star", status="STOPPED")
                         cur = read_live_game_snapshot(self.journal_dir, profiles_path=self.profiles_path, require_fresh_status=False)
-                        if cur.interdicted or cur.docked or not cur.supercruise:
+                        if cur.interdicted or cur.docked or not cur.supercruise or cur.in_danger or cur.hull_pct < start_hull:
+                            raise LoopHalt("hazard_flying_clear_of_star")
+                        if not allow_overheating_escape and cur.overheating:
+                            raise LoopHalt("hazard_flying_clear_of_star")
+                        st_fly = _read_stable_json(self.journal_dir / "Status.json")
+                        fl_fly = int(st_fly.get("Flags", 0))
+                        if fl_fly & FlagsScoopingFuel:
+                            if time.monotonic() >= hard_end:
+                                raise LoopHalt("corona_exit_unconfirmed")
+                            end_fly = time.monotonic() + fly_away_s
+                        elif allow_overheating_escape and not cur.overheating:
                             break
                         time.sleep(0.2)
                 finally:
@@ -3079,6 +3408,22 @@ class LiveTradeLoopPorts:
         fs = self.route.fuel_scoop
         snap = self.snapshot()
         fuel_cap = max(1.0, float(snap.fuel_capacity))
+        aborted = False
+        overheat_abort = False
+
+        def guard_scoop():
+            nonlocal overheat_abort
+            stopped, why = self.should_stop()
+            if stopped or not _find_game_window()[1]:
+                raise LoopHalt(f"stopped_or_lost_focus_during_scoop:{why}", status="STOPPED")
+            current = self.snapshot()
+            if (current.interdicted or current.in_danger or current.docked
+                    or not current.supercruise or current.hull_pct < snap.hull_pct):
+                raise LoopHalt("fuel_scoop_hazard")
+            if current.overheating:
+                overheat_abort = True
+                raise LoopHalt("fuel_scoop_overheating")
+
         start_fuel = float(snap.fuel_main)
         start_pct = (start_fuel / fuel_cap) * 100.0
         self.log(
@@ -3092,6 +3437,7 @@ class LiveTradeLoopPorts:
         time.sleep(0.35)
 
         try:
+            guard_scoop()
             # 1. Pitch nose off the star disk center so the ship only grazes the outer corona (never hits exclusion zone)
             bgr0, _ = self._capture_bgr()
             if shr.star_ahead_coverage(bgr0, center_only=True) >= 10.0 or ap.is_sun_dead_ahead(ap.scrReg):
@@ -3099,6 +3445,7 @@ class LiveTradeLoopPorts:
                 ap.keys.send("PitchUpButton", state=1)
                 try:
                     while time.monotonic() < pitch_dl:
+                        guard_scoop()
                         stopped, why = self.should_stop()
                         if stopped:
                             raise LoopHalt(f"stopped_during_fuel_scoop_pitch: {why}", status="STOPPED")
@@ -3115,11 +3462,15 @@ class LiveTradeLoopPorts:
 
             # 2. If not yet inside the scooping corona, creep gently forward at 50% throttle until FlagsScoopingFuel turns ON
             for creep_try in range(2):
+                guard_scoop()
                 st_c = _read_stable_json(self.journal_dir / "Status.json")
                 fl_c = int(st_c.get("Flags", 0))
                 if fl_c & (FlagsBeingInterdicted | FlagsDocked) or not (fl_c & FlagsSupercruise):
                     raise LoopHalt("hazard_before_fuel_scoop_approach", status="BLOCKED")
-                if fl_c & (FlagsOverHeating | FlagsHasLatLong):
+                if fl_c & FlagsOverHeating:
+                    overheat_abort = True
+                    raise LoopHalt("fuel_scoop_overheating")
+                if fl_c & FlagsHasLatLong:
                     self.log("Fuel Scoop aborted before approach: thermal/exclusion warning active")
                     return False
                 if fl_c & FlagsScoopingFuel:
@@ -3128,6 +3479,7 @@ class LiveTradeLoopPorts:
                 creep_end = time.monotonic() + (3.2 if creep_try == 0 else 2.2)
                 try:
                     while time.monotonic() < creep_end:
+                        guard_scoop()
                         stopped, why = self.should_stop()
                         if stopped:
                             raise LoopHalt(f"stopped_during_fuel_scoop_approach: {why}", status="STOPPED")
@@ -3161,8 +3513,15 @@ class LiveTradeLoopPorts:
             last_fuel = float((st_chk.get("Fuel") or {}).get("FuelMain") or start_fuel)
             scoop_lost_since: float | None = None
             scooped_any = False
+            samples = []
+            next_read = scoop_t0
+            previous_push_rate = None
+            cooling = False
+            missing_since = None
+            moves = 0
 
             while time.monotonic() < scoop_deadline:
+                guard_scoop()
                 stopped, why = self.should_stop()
                 if stopped:
                     raise LoopHalt(f"stopped_during_fuel_scoop: {why}", status="STOPPED")
@@ -3174,8 +3533,8 @@ class LiveTradeLoopPorts:
                 if fl_s & (FlagsBeingInterdicted | FlagsDocked) or not (fl_s & FlagsSupercruise):
                     raise LoopHalt("hazard_during_fuel_scoop", status="BLOCKED")
                 if fl_s & FlagsOverHeating:
-                    self.log("Fuel Scoop thermal guard triggered (FlagsOverHeating) — pitching clear immediately!")
-                    break
+                    overheat_abort = True
+                    raise LoopHalt("fuel_scoop_overheating")
                 if fl_s & FlagsHasLatLong:
                     self.log("Fuel Scoop exclusion zone guard triggered (FlagsHasLatLong) — pitching clear immediately!")
                     break
@@ -3192,7 +3551,60 @@ class LiveTradeLoopPorts:
 
                 if fl_s & FlagsScoopingFuel:
                     scoop_lost_since = None
+                    now = time.monotonic()
+                    if now >= next_read:
+                        next_read = now + 1.0
+                        frame, _ = self._capture_bgr()
+                        heat, rate = shr.read_scoop_hud(frame, self._ocr_batch)
+                        guard_scoop()
+                        if heat is None or time.monotonic() - now > 0.9:
+                            missing_since = missing_since or now
+                            if now - missing_since > 3.0:
+                                self.log("Scoop HUD heat unverified; clearing star")
+                                break
+                        else:
+                            missing_since = None
+                            samples = samples[-4:] + [(now, heat, cur_fuel, rate)]
+                            action, prediction = scoop_control(samples, snap.scoop_limit_kg_s)
+                            if heat <= 65 and prediction <= 68:
+                                cooling = False
+                            if action == "clear":
+                                self.log(f"Scoop thermal limit: heat={heat}%; clearing star")
+                                break
+                            if action == "retreat":
+                                cooling = True
+                                if moves >= 10:
+                                    break
+                            if action == "advance" and (cooling or moves >= 8 or
+                                    (previous_push_rate is not None and rate <= previous_push_rate + 1.0)):
+                                action = "hold"
+                            if action in ("advance", "retreat"):
+                                self.log(f"Scoop {action}: heat={heat}%, forecast={prediction:.1f}%, rate={rate} kg/s")
+                                if action == "retreat":
+                                    self._hold_key_guarded(ap, "PitchUpButton", 0.65,
+                                                           require_supercruise=True, guard_context="scoop_retreat")
+                                    previous_push_rate = None
+                                elif shr.star_ahead_coverage(frame, center_only=True) >= 16 or ap.is_sun_dead_ahead(ap.scrReg):
+                                    break
+                                else:
+                                    previous_push_rate = rate
+                                guard_scoop()
+                                self._assert_safe_supercruise("scoop_adjust")
+                                ap.keys.send("SetSpeed50", hold=0.1)
+                                try:
+                                    until = min(scoop_deadline, time.monotonic() + (0.9 if cooling else 0.65))
+                                    while time.monotonic() < until:
+                                        guard_scoop()
+                                        if not int(self._assert_safe_supercruise("scoop_adjust").get("Flags", 0)) & FlagsScoopingFuel:
+                                            break
+                                        time.sleep(0.08)
+                                finally:
+                                    ap.keys.send("SetSpeedZero", repeat=2)
+                                    ap.speed_demand = None
+                                moves += 1
+                                samples.clear()
                 else:
+                    samples.clear()
                     if scoop_lost_since is None:
                         scoop_lost_since = time.monotonic()
                     elif time.monotonic() - scoop_lost_since >= 2.5:
@@ -3211,11 +3623,28 @@ class LiveTradeLoopPorts:
                 f"({(final_fuel / fuel_cap) * 100.0:.1f}%)"
             )
             return scooped_any or final_fuel > start_fuel + 0.05
+        except BaseException:
+            aborted = True
+            raise
         finally:
             ap.keys.send("SetSpeedZero", repeat=2)
             ap.speed_demand = None
-            # Always pitch completely clear of the star corona & cool down after scooping!
-            self._pitch_clear_of_star(ap, extra_pitch_s=2.4, fly_away_s=9.0)
+            if overheat_abort:
+                # Never leave the ship parked at 0% throttle inside a star's corona while overheating:
+                # pitch nose away and exit the corona safely before propagating LoopHalt("fuel_scoop_overheating").
+                try:
+                    if not self.should_stop()[0] and _find_game_window()[1]:
+                        self._pitch_clear_of_star(
+                            ap,
+                            extra_pitch_s=2.4,
+                            fly_away_s=6.0,
+                            allow_overheating_escape=True,
+                        )
+                except Exception as exc:
+                    self.log(f"Thermal corona escape interrupted: {exc}")
+            elif not aborted:
+                guard_scoop()
+                self._pitch_clear_of_star(ap, extra_pitch_s=2.4, fly_away_s=9.0)
 
     def clear_star_after_jump(self, *, star_class: str = "") -> None:
         """Safe bounded star clearance with optional Fuel Scoop when fitted & needed."""
@@ -3583,18 +4012,7 @@ class LiveTradeLoopPorts:
                 time.sleep(0.12)
                 continue
 
-            axes_cmd = {}
-            if abs(pit) > 2.0:
-                key = "PitchUpButton" if pit > 0 else "PitchDownButton"
-                axes_cmd[key] = min(1.3, max(0.07, (abs(pit) * 0.72) / pitch_rate))
-            if abs(yaw) > 2.0:
-                key = "YawRightButton" if yaw > 0 else "YawLeftButton"
-                axes_cmd[key] = min(1.3, max(0.07, (abs(yaw) * 0.72) / yaw_rate))
-            if can_roll and not in_oc_align:
-                rs = compute_situational_roll(pit, yaw, False)
-                if rs:
-                    rkey = "RollRightButton" if rs > 0 else "RollLeftButton"
-                    axes_cmd[rkey] = min(0.85, max(0.15, (abs(yaw) * 0.55) / roll_rate))
+            axes_cmd = space_alignment_axes(pit, yaw, pitch_rate, yaw_rate, roll_rate, can_roll and not in_oc_align)
             self._hold_axes_guarded(
                 ap, axes_cmd, require_supercruise=True, guard_context="sc_station_align_cmp"
             )
@@ -4278,7 +4696,26 @@ class LiveTradeLoopPorts:
         time.sleep(0.6)
         self._assert_safe_supercruise("planetary_escape_complete")
 
-    def _ensure_supercruise_for_station_approach(self, ap) -> None:
+    def recover_star_drop(self):
+        snap = self.snapshot()
+        if (not snap.dropped_at_primary or not snap.verified_departure or not snap.foreground
+                or snap.interdicted or snap.overheating or snap.in_danger or self.should_stop()[0]):
+            raise LoopHalt("star_escape_not_verified")
+        self.log("[AUTO] Confirmed primary star drop; recovering via Supercruise escape vector")
+        ap = self._ensure_ap()
+        try:
+            self._ensure_supercruise_for_station_approach(ap, star_escape=True)
+        except LoopHalt:
+            try:
+                status = _read_stable_json(self.journal_dir / "Status.json")
+                if int(status.get("Flags", 0)) & FlagsFsdCharging and _find_game_window()[1]:
+                    result = cancel_fsd_charge(self.journal_dir, keys=ap.keys)
+                    self.log(f"Star escape FSD cancellation: {result}")
+            except Exception as exc:
+                self.log(f"Star escape cancellation unconfirmed: {exc}")
+            raise
+
+    def _ensure_supercruise_for_station_approach(self, ap, *, star_escape=False) -> None:
         """If currently in normal space (e.g. after relogging or emergency drop near star), clear star and enter Supercruise."""
         from EDAP_data import FlagsFsdCharging, FlagsFsdCooldown, FlagsSupercruise
 
@@ -4303,6 +4740,25 @@ class LiveTradeLoopPorts:
         self.log("Ship is in normal space — retracting hardpoints (if out), clearing star, and entering Supercruise...")
         self._ensure_hardpoints_retracted(ap)
         self._pitch_clear_of_star(ap, extra_pitch_s=2.0, fly_away_s=0.0)
+
+        # Load the compass model before charging. A cold start costs seconds
+        # during which a ship at a star's exclusion limit is heating rapidly.
+        if self._rt_models is None:
+            from MachineLearning import RapidMachLearn
+            self._rt_models = RapidMachLearn()
+        baseline = self.snapshot()
+        initial_hull = baseline.hull_pct
+        if star_escape:
+            if (not baseline.dropped_at_primary or not baseline.verified_departure or not baseline.foreground
+                    or baseline.gui_focus or baseline.in_danger or baseline.overheating or baseline.interdicted
+                    or self.should_stop()[0] or not ap.keys.keys.get("DeployHeatSink")
+                    or not ap.keys.keys.get("Supercruise")):
+                raise LoopHalt("cannot_prepare_star_escape")
+            self.log("Deploying heat sink before primary-star escape charge")
+            ap.keys.send("DeployHeatSink", hold=0.10)
+            time.sleep(0.35)
+            if self.should_stop()[0] or not _find_game_window()[1]:
+                raise LoopHalt("stopped_before_star_escape", status="STOPPED")
 
         st_raw = _read_stable_json(self.journal_dir / "Status.json")
         fl = int(st_raw.get("Flags", 0))
@@ -4341,12 +4797,8 @@ class LiveTradeLoopPorts:
         ap.keys.send("SetSpeed100", hold=0.10)
         enter_deadline = time.monotonic() + 55.0
         reasserted = False
-        heatsink_used = False
         escape_logged = False
         t0 = time.monotonic()
-        if self._rt_models is None:
-            from MachineLearning import RapidMachLearn
-            self._rt_models = RapidMachLearn()
         rpy = shr.resolve_rpy_profile(self.snapshot().ship_type)
         pitch_rate = max(6.0, float(rpy.pitch_50))
         yaw_rate = max(4.0, float(rpy.yaw_50))
@@ -4364,10 +4816,9 @@ class LiveTradeLoopPorts:
             if cur.interdicted or cur.docked:
                 ap.keys.send("SetSpeedZero", repeat=2)
                 raise LoopHalt("hazard_entering_supercruise_for_station_approach", status="BLOCKED")
-            if cur.overheating and not heatsink_used and ap.keys.keys.get("DeployHeatSink"):
-                self.log("Overheating during star escape — deploying Heat Sink to complete Supercruise entry!")
-                ap.keys.send("DeployHeatSink", hold=0.10)
-                heatsink_used = True
+            if cur.overheating or cur.hull_pct < initial_hull or cur.in_danger:
+                ap.keys.send("SetSpeedZero", repeat=2)
+                raise LoopHalt("hazard_during_star_escape")
             st_c = _read_stable_json(self.journal_dir / "Status.json")
             cfl = int(st_c.get("Flags", 0))
             if cfl & FlagsSupercruise:
@@ -4380,6 +4831,11 @@ class LiveTradeLoopPorts:
                     if stopped:
                         ap.keys.send("SetSpeedZero", repeat=2)
                         raise LoopHalt(f"stopped_clearing_star_in_sc: {why}", status="STOPPED")
+                    safe = self.snapshot()
+                    if (not safe.foreground or not safe.supercruise or safe.interdicted or safe.overheating
+                            or safe.in_danger or safe.hull_pct < initial_hull):
+                        ap.keys.send("SetSpeedZero", repeat=2)
+                        raise LoopHalt("hazard_clearing_star_after_entry")
                     time.sleep(0.2)
                 ap.keys.send("SetSpeedZero", repeat=2)
                 ap.speed_demand = None
@@ -4393,7 +4849,7 @@ class LiveTradeLoopPorts:
 
             # Escape Vector ('Курс отхода') tracking: track full-windshield cyan reticle immediately,
             # falling back to compass (with brief memory across cyan compass blinks) when behind ship.
-            if (cfl & FlagsFsdCharging) and elapsed >= 2.0:
+            if (cfl & FlagsFsdCharging) and (star_escape or elapsed >= 2.0):
                 bgr_ev, _ = self._capture_bgr()
                 ret = shr.detect_escape_vector_reticle(bgr_ev)
                 if ret is not None:
@@ -4401,14 +4857,16 @@ class LiveTradeLoopPorts:
                     if not escape_logged:
                         self.log(f"Escape Vector reticle detected (dx={dx:+.3f}, dy={dy:+.3f}) — centering...")
                         escape_logged = True
+                    # Preserve the reticle's normalized dead zone. Only bank on
+                    # calibrated compass angles, never on a pixel offset.
+                    axes = {}
                     if abs(dx) > 0.02:
-                        key = "YawRightButton" if dx > 0 else "YawLeftButton"
-                        self._hold_key_guarded(ap, key, min(1.4, max(0.08, abs(dx) * 6.0)))
+                        axes["YawRightButton" if dx > 0 else "YawLeftButton"] = min(0.45, max(0.08, abs(dx)*6))
                     if abs(dy) > 0.02:
-                        key = "PitchUpButton" if dy < 0 else "PitchDownButton"
-                        self._hold_key_guarded(ap, key, min(1.2, max(0.08, abs(dy) * 5.0)))
+                        axes["PitchUpButton" if dy < 0 else "PitchDownButton"] = min(0.45, max(0.08, abs(dy)*5))
+                    self._hold_axes_guarded(ap, axes, guard_context="escape_reticle")
                     ap.keys.send("SetSpeed100", hold=0.08)
-                elif elapsed >= 5.0:
+                elif elapsed >= (1.0 if star_escape else 5.0):
                     nav = ap.get_nav_offset(ap.scrReg, provider=self._rt_models, frame=bgr_ev)
                     if nav is not None:
                         if not escape_logged:
@@ -4417,15 +4875,10 @@ class LiveTradeLoopPorts:
                         z = float(nav.get("z", 0.0))
                         pit = float(nav.get("pit", 0.0))
                         yaw = float(nav.get("yaw", 0.0))
-                        if z < 0.0:
-                            self._hold_key_guarded(ap, "PitchUpButton", min(1.8, max(0.6, 45.0 / pitch_rate)))
-                        else:
-                            if abs(pit) > 4.0:
-                                key = "PitchUpButton" if pit > 0 else "PitchDownButton"
-                                self._hold_key_guarded(ap, key, min(1.0, max(0.08, (abs(pit) * 0.7) / pitch_rate)))
-                            if abs(yaw) > 4.0:
-                                key = "YawRightButton" if yaw > 0 else "YawLeftButton"
-                                self._hold_key_guarded(ap, key, min(1.0, max(0.08, (abs(yaw) * 0.7) / yaw_rate)))
+                        axes = space_alignment_axes(pit, yaw, pitch_rate, yaw_rate, max(10, rpy.roll_50),
+                            bool(ap.keys.keys.get("RollLeftButton") and ap.keys.keys.get("RollRightButton")),
+                            behind=z < 0, cap=0.45)
+                        self._hold_axes_guarded(ap, axes, guard_context="escape_compass")
                         ap.keys.send("SetSpeed100", hold=0.08)
             time.sleep(0.15)
 
@@ -5278,7 +5731,7 @@ class LiveTradeLoopPorts:
             sequence=int(snap.cursor["sequence"]),
             anchor=snap.cursor.get("anchor"),
         )
-        grant_ev = wait_request_receipt(
+        request_rec, grant_rec = wait_request_receipt(
             lambda c: read_events(self.journal_dir, c, max_records=500),
             cursor,
             station,
@@ -5286,8 +5739,9 @@ class LiveTradeLoopPorts:
             time.sleep,
             self.log,
             timeout=12.0,
+            return_records=True,
         )
-        pad = int(grant_ev.get("LandingPad", 0))
+        pad = grant_rec.data["LandingPad"]
         # Passive bounded wait for native ADC to land
         dock_rec, new_cursor = self._wait_journal_event(snap.cursor, ("Docked",), timeout_s=float(queue_timeout_s))
         # Confirm Status.json FlagsDocked
@@ -5296,8 +5750,8 @@ class LiveTradeLoopPorts:
             cur = self.snapshot()
             if cur.docked and cur.market_id == destination.market_id:
                 return DockReceipt(
-                    request_event_id=f"{dock_rec.file}:req:{pad}",
-                    grant_event_id=f"{dock_rec.file}:grant:{pad}",
+                    request_event_id=request_rec.identity,
+                    grant_event_id=grant_rec.identity,
                     docked_event_id=dock_rec.identity,
                     landing_pad=pad,
                     station=str(dock_rec.data.get("StationName", destination.station)),

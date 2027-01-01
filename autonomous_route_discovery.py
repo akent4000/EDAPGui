@@ -529,7 +529,9 @@ def discover_best_trade_loops(
     if len(stations) < 2 or cargo_capacity <= 0 or spendable_credits <= 0:
         return []
 
-    jump_range = max(5.0, float(laden_jump_range_ly))
+    jump_range = float(laden_jump_range_ly)
+    if not math.isfinite(jump_range) or jump_range <= 0:
+        return []
     eff_loop_ly = max(1.0, float(max_loop_leg_ly))
     cur_pair_key = (
         (min(current_pair_market_ids), max(current_pair_market_ids))
@@ -558,6 +560,16 @@ def discover_best_trade_loops(
                 continue
             loop_hops = max(1, math.ceil(leg_dist / jump_range))
             if loop_hops > 2:
+                continue
+            # Straight-line distance only gives a lower bound. Require a known
+            # intermediate star within loaded range of both endpoints before
+            # buying cargo. Spansh may omit usable uninhabited systems.
+            if loop_hops == 2 and not any(
+                via.system_address not in (sa.system_address, sb.system_address)
+                and _dist_3d(sa, via) <= jump_range
+                and _dist_3d(via, sb) <= jump_range
+                for via in stations
+            ):
                 continue
 
             # Start at whichever endpoint is closer to current position

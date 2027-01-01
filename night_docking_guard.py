@@ -106,10 +106,10 @@ def bounded_queue_wait(observe, now, sleep, *, timeout, phase, log, poll=1.0,
             raise DockingStop("invalid_queue_phase")
         sleep(min(poll,max(0,deadline-now())))
 
-def wait_request_receipt(read, cursor, station, now, sleep, log, *, timeout=12.0):
+def wait_request_receipt(read, cursor, station, now, sleep, log, *, timeout=12.0, return_records=False):
     """Require ordered, exact, fresh journal evidence; no blind retries."""
     start=now(); last=start
-    requested=False
+    requested=None
     while now()-start<timeout:
         t=now()
         if not finite_number(t) or t<last:
@@ -129,13 +129,15 @@ def wait_request_receipt(read, cursor, station, now, sleep, log, *, timeout=12.0
                 raise DockingStop("wrong_docking_receipt")
             if "StarSystem" in event and normalized(event["StarSystem"])!=normalized(station.system):
                 raise DockingStop("wrong_docking_system")
-            if kind=="DockingRequested" and not requested:
-                requested=True
+            if kind=="DockingRequested" and requested is None:
+                requested=record
             elif kind in ("DockingDenied","DockingCancelled"):
                 log(f"{kind}: {event.get('Reason','unknown')}; no retry")
                 raise DockingStop(kind+":"+str(event.get("Reason","unknown")))
-            elif kind=="DockingGranted" and requested and type(event.get("LandingPad")) is int and event["LandingPad"]>0:
+            elif kind=="DockingGranted" and requested is not None and type(event.get("LandingPad")) is int and event["LandingPad"]>0:
                 log("Confirmed fresh docking grant at pad "+str(event["LandingPad"]))
+                if return_records:
+                    return requested, record
                 return event
             else:
                 raise DockingStop("unexpected_docking_receipt:"+kind)

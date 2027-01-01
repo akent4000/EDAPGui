@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import math
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 from trade_loop_config import CommodityOrder, StationEndpoint, TradeLeg, TradeLoopRoute
 from trade_loop_store import CheckpointStore, PendingAction, StoreError
@@ -76,6 +76,18 @@ class LiveSnapshot:
     has_fuel_scoop: bool = False
     max_jump_range_ly: float = 0.0
     last_star_class: str = ""
+    unladen_mass: float = 0.0
+    verified_departure: StationEndpoint | None = None
+    dropped_at_primary: bool = False
+    scoop_limit_kg_s: float | None = None
+
+    @property
+    def laden_jump_range_ly(self) -> float:
+        """Conservative estimate for discovery only. NavRoute remains authoritative."""
+        if self.unladen_mass > 0 and math.isfinite(self.unladen_mass):
+            full_mass = self.unladen_mass + self.fuel_capacity + self.cargo_capacity
+            return self.max_jump_range_ly * self.unladen_mass / full_mass
+        return self.max_jump_range_ly or 22.0
 
 
 @dataclass(frozen=True)
@@ -315,6 +327,7 @@ class TradeLoopPorts(Protocol):
     def should_stop(self) -> tuple[bool, str]: ...
     def emergency_halt(self, reason: str) -> None: ...
     def snapshot(self) -> LiveSnapshot: ...
+    def restore_station_menu(self, baseline: LiveSnapshot, guard: Callable[[LiveSnapshot], None]) -> LiveSnapshot: ...
     def inspect_services(self, snap: LiveSnapshot) -> dict[str, ServiceQuote]: ...
     def perform_service(self, kind: str, max_cost: int, snap: LiveSnapshot) -> ServiceReceipt: ...
     def open_and_read_market(self, endpoint: StationEndpoint, commodity: str) -> MarketQuote: ...
@@ -405,6 +418,23 @@ def _is_docked_at_destination(route: TradeLoopRoute, snap: LiveSnapshot) -> bool
     )
 
 
+def _can_recover_empty_departure(route: TradeLoopRoute, snap: LiveSnapshot) -> bool:
+    source = snap.verified_departure
+    return bool(
+        route.autonomous.enabled and route.dynamic_trade.enabled and source
+        and source.system_address == snap.system_address and source.system == snap.system
+        and source.market_id == snap.last_undocked_market_id and snap.destination_system_address
+        and snap.system_address != route.outbound.origin.system_address
+        and snap.in_main_ship and snap.foreground and not snap.gui_focus
+        and (not snap.supercruise or bool(snap.last_star_class))
+        and not snap.docked and not snap.landed and not snap.mass_locked and not snap.landing_gear_down
+        and not snap.has_lat_long and not snap.altitude_invalid and snap.altitude_m is None
+        and not snap.in_danger and not snap.interdicted and not snap.overheating and snap.hull_pct >= 99.5
+        and not snap.cargo_count and not snap.cargo_items and not snap.has_mission_or_stolen_cargo
+        and snap.fuel_main >= route.ship.min_fuel_tons + max(0.5, snap.max_fuel_per_jump)
+    )
+
+
 def evaluate_preflight(
     route: TradeLoopRoute,
     snap: LiveSnapshot,
@@ -417,9 +447,10 @@ def evaluate_preflight(
     origin = expected_origin or route.outbound.origin
     in_space_out = _can_resume_in_space_outbound(route, snap, origin)
     in_space_ret = _can_resume_in_space_return(route, snap)
-    in_space_resume = in_space_out or in_space_ret
+    recovering = _can_recover_empty_departure(route, snap)
+    in_space_resume = in_space_out or in_space_ret or recovering
     cargo_desc = ", ".join(f"{q}t {c}" for c, q in sorted(snap.cargo_items.items())) or f"{snap.cargo_count}t"
-    resume_leg_tag = "return" if in_space_ret else "outbound"
+    resume_leg_tag = "relocate" if recovering else ("return" if in_space_ret else "outbound")
     docked_at_dest = _is_docked_at_destination(route, snap)
 
     def add(name: str, ok: bool, detail: str) -> None:
@@ -1507,6 +1538,7 @@ class TradeLoopEngine:
         cycle: int,
         current_endpoint: StationEndpoint,
         force: bool = False,
+        departure: LiveSnapshot | None = None,
     ) -> bool:
         """Evaluate Spansh trade loops and relocate when net gain exceeds relocation loss
         (or when current route has exhausted below min_cycle_profit).
@@ -1522,7 +1554,17 @@ class TradeLoopEngine:
 
         snap = self.ports.snapshot()
         self._guard(snap)
-        if not snap.docked or snap.cargo_count > 0:
+        def verify_departure(now: LiveSnapshot) -> None:
+            if departure is not None and (
+                not _can_recover_empty_departure(self.route, now)
+                or now.verified_departure != current_endpoint
+                or now.destination_system_address != departure.destination_system_address
+                or now.ship_id != departure.ship_id or now.balance != departure.balance
+            ):
+                raise LoopHalt("empty_departure_evidence_changed")
+
+        verify_departure(snap)
+        if (not snap.docked and departure is None) or snap.cargo_count > 0:
             return False
 
         # Compute live/cached current route profitability first (or 0 if starting away from configured loop)
@@ -1530,7 +1572,7 @@ class TradeLoopEngine:
             self.route.outbound.origin.market_id,
             self.route.outbound.destination.market_id,
         )
-        if not on_configured_loop:
+        if departure is not None or not on_configured_loop:
             cur_profit = 0
         else:
             other_endpoint = (
@@ -1586,6 +1628,10 @@ class TradeLoopEngine:
                 return False
 
             cand = decision.best_candidate
+            if departure is not None:
+                snap = self.ports.snapshot()
+                self._guard(snap)
+                verify_departure(snap)
             self.ports.log(f"[AUTO] Switching route: {decision.reason}")
             self._close_market_if_open()
 
@@ -1614,6 +1660,7 @@ class TradeLoopEngine:
                 self.store.set_phase("AUTONOMOUS_RELOCATE", cycle=cycle, leg_index=0)
                 self._run_flight_leg(reloc_leg, cycle, leg_index=0)
                 self._run_station_services("reloc_arrive", cycle, 0)
+                departure = None
 
             # Verify live Market.json at new origin A against candidate B forecast
             live_a_mkt = self._read_full_market(
@@ -1677,6 +1724,10 @@ class TradeLoopEngine:
             snap = self.ports.snapshot()
             self._guard(snap)
             start_leg = self.route.leg(st.leg_index)
+            if (snap.verified_departure and snap.in_danger and not self.route.safety.dry_run
+                    and self.route.autonomous.enabled and hasattr(self.ports, "wait_departure_scan")):
+                snap = self.ports.wait_departure_scan(snap, self._guard)
+                self._guard(snap)
             preflight = evaluate_preflight(self.route, snap, expected_origin=start_leg.origin)
             if not preflight["ok"]:
                 failed_names = ", ".join(f"{c['check']}({c['detail']})" for c in preflight["failed"])
@@ -1688,8 +1739,42 @@ class TradeLoopEngine:
                 self.store.mark_terminal("COMPLETED", "dry_run_preflight_passed")
                 return self._make_result("COMPLETED", "dry_run_preflight_passed", preflight)
 
+            # Only after ensure_resumable, preflight and the dry-run exit.
+            # A relocation can open the galaxy map before any station services.
+            if snap.docked and snap.gui_focus == 5:
+                snap = self.ports.restore_station_menu(snap, self._guard)
+                self._guard(snap)
             start_cycle = st.cycle
             start_leg_idx = st.leg_index
+            if _can_recover_empty_departure(self.route, snap):
+                if snap.dropped_at_primary:
+                    self.ports.recover_star_drop()
+                    after = self.ports.snapshot()
+                    self._guard(after)
+                    if (not after.supercruise or after.system_address != snap.system_address
+                            or not _can_recover_empty_departure(self.route, after)
+                            or after.destination_system_address != snap.destination_system_address):
+                        raise LoopHalt("star_escape_not_confirmed")
+                    snap = after
+                elif snap.supercruise:
+                    self.ports.clear_star_after_jump(star_class=snap.last_star_class)
+                    after = self.ports.snapshot()
+                    self._guard(after)
+                    if (not _can_recover_empty_departure(self.route, after)
+                            or after.verified_departure != snap.verified_departure
+                            or after.destination_system_address != snap.destination_system_address):
+                        raise LoopHalt("empty_relocation_changed_during_star_clear")
+                    snap = after
+                self.ports.log("[AUTO] Re-evaluating interrupted empty relocation from current system")
+                if not self._maybe_relocate_autonomous(
+                    cycle=start_cycle, current_endpoint=snap.verified_departure, force=True, departure=snap,
+                ):
+                    raise LoopHalt("autonomous_no_viable_route_from_space")
+                snap = self.ports.snapshot()
+                self._guard(snap)
+                if not snap.docked or snap.market_id != self.route.outbound.origin.market_id or snap.cargo_count:
+                    raise LoopHalt("empty_departure_arrival_not_verified")
+                start_leg_idx = 0
             if start_leg_idx == 0 and _is_docked_at_destination(self.route, snap):
                 self.ports.log(
                     f"[Cycle {start_cycle}] Already docked at destination station {snap.station}; "
@@ -1759,7 +1844,7 @@ class TradeLoopEngine:
                         if self._maybe_relocate_autonomous(
                             cycle=cycle,
                             current_endpoint=leg.origin,
-                            force=(cycle == start_cycle and leg_idx == start_leg_idx),
+                            force=(cycle == start_cycle and leg_idx == start_leg_idx and not self._relocations_done),
                         ):
                             leg_idx = 0
                             leg = self.route.leg(0)

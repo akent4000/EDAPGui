@@ -3396,6 +3396,12 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
         self.assertEqual(st2["submit_clicks"], 1)
 
     def test_occluded_jump_unconfirmed_forward_target_triggers_supercruise_bypass_and_jumps(self):
+        self._exercise_obscured_jump(False)
+
+    def test_disagreeing_target_needs_dashed_ring_and_realign_before_jump(self):
+        self._exercise_obscured_jump(True)
+
+    def _exercise_obscured_jump(self, disagreement):
         """Regression for live-20270101-022600: when a planet blocks the hyperspace target so
         realtime_align aborts with unconfirmed_forward_target while compass is dead-center,
         align_and_jump probes FSD -> detects obscured target -> runs Supercruise planet bypass -> jumps.
@@ -3450,7 +3456,7 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
                     # Target behind dark planet: compass dead-center, weak/missing dashed HUD reticle
                     mock_ap._rt_last_abort = (
                         clock[0],
-                        "unconfirmed_forward_target",
+                        "compass_target_disagreement" if disagreement else "unconfirmed_forward_target",
                         SimpleNamespace(pitch=0.6, yaw=-0.6, confidence=0.90, behind=False),
                         None,
                     )
@@ -3464,6 +3470,16 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
             ports = self._build_mock_live_ports(jdir, route, mock_ap)
             ports.snapshot = lambda: read_live_game_snapshot(jdir, require_fresh_status=False)
             ports._capture_bgr = lambda: (np.zeros((1600, 2560, 3), dtype=np.uint8), 0.0)
+
+            if disagreement:
+                frame = np.zeros((1600, 2560, 3), dtype=np.uint8)
+                cv2.circle(frame, (1333, 800), 60, (0, 160, 240), 1)
+                self.assertFalse(shr.detect_centered_dashed_jump_target(frame))
+                frame.fill(0)
+                for angle in range(0, 360, 20):
+                    cv2.ellipse(frame, (1333, 800), (60, 60), 0, angle, angle+11, (0, 160, 240), 1)
+                self.assertTrue(shr.detect_centered_dashed_jump_target(frame))
+                ports._capture_bgr = lambda: (frame, 0.0)
 
             def _mock_bypass(ap_obj, snap_obj, *, attempt, leg_seconds):
                 state["bypass_calls"] += 1
@@ -3488,8 +3504,240 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
                 )
 
             self.assertEqual(state["bypass_calls"], 1)
-            self.assertEqual(state["fsd_presses"], 2)
+            self.assertEqual(state["fsd_presses"], 1 if disagreement else 2)
+            self.assertGreaterEqual(state["align_calls"], 2)
             self.assertEqual(jr.target_system, target_sys)
+
+    def test_scoop_heat_prediction_and_rate_confirmation(self):
+        def action(heats, rate=43, gain=0.043):
+            return tla.scoop_control([(t, h, 100+t*gain, rate) for t,h in enumerate(heats)], 343)[0]
+        self.assertEqual(action([51,51,51,52,53]), "advance")
+        self.assertEqual(action([51]*5, 340, 0.34), "hold")
+        self.assertEqual(action([51]*5, 43, 0.01), "hold")
+        self.assertEqual(action([51]*5, None), "hold")
+        self.assertEqual(action([64,65,66,67,68]), "hold")
+        self.assertEqual(action([57,57,57,59,61]), "retreat")
+        self.assertEqual(action([75]), "retreat")
+        self.assertEqual(action([82]), "clear")
+        image = np.zeros((800,1280,3), np.uint8)
+        image[280:284,551:598,2] = 190
+        read = lambda crops: [shr.TextObs(t, 0.98) for t in ("51%", "51%", "42,79/с")]
+        self.assertEqual(shr.read_scoop_hud(image, read), (51, 42.79))
+        image[280:284,551:628,2] = 190
+        self.assertEqual(shr.read_scoop_hud(image, read), (None, None))
+
+    def test_blest_arrival_class_and_interrupted_relocation(self):
+        from unittest.mock import patch
+        route, _ = self._make_route_and_dest()
+        nodes = [dict(StarSystem=name, SystemAddress=addr, StarClass=kind)
+                 for name, addr, kind in (("Origin", 1, "T"), ("Blest", 2, "F"), ("LHS 1731", 3, "M"))]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            self._write_offline_session(path, dict(timestamp="2026-12-31T14:18:00Z", Flags=FlagsInMainShip | FlagsSupercruise,
+                Fuel={"FuelMain":108.58}, Destination=dict(Name="LHS 1731", System=3, Body=0)))
+            (path/"Cargo.json").write_text(json.dumps(dict(Count=0, Inventory=[])))
+            nav = path/"NavRoute.json"
+            nav.write_text(json.dumps(dict(Route=nodes)))
+            journal = next(path.glob("Journal.*.log"))
+            events = [
+                dict(event="Docked", StationName="Port", MarketID=42, **nodes[0]),
+                dict(event="Undocked", StationName="Port", MarketID=42),
+                dict(event="StartJump", JumpType="Hyperspace", **nodes[1]),
+                dict(event="FSDTarget", Name="LHS 1731", SystemAddress=3, StarClass="M"),
+                dict(event="FSDJump", StarSystem="Blest", SystemAddress=2),
+            ]
+            original = journal.read_text()
+            def read():
+                journal.write_text(original + "".join(json.dumps(dict(e, timestamp="2026-12-31T14:18:00Z"))+"\n"
+                                                      for e in events))
+                return read_live_game_snapshot(path, require_fresh_status=False)
+            snap = read()
+            self.assertEqual(snap.last_star_class, "F")
+            self.assertEqual(snap.verified_departure.system, "Blest")
+            ports = self._build_mock_live_ports(path, route, _MockAutopilot(_RecordingKeys()))
+            ports.route = replace(route, fuel_scoop=replace(route.fuel_scoop, enabled=True, scoop_below_pct=97))
+            ports.snapshot = lambda: replace(snap, has_fuel_scoop=True)
+            with patch.object(ports, "_scoop_fuel_at_star") as scoop:
+                ports.clear_star_after_jump()
+                scoop.assert_called_once_with(ports._ap, star_class="F")
+            # A matching suffix alone is insufficient without an intervening NavRoute event.
+            events[0]["StarSystem"], events[0]["SystemAddress"] = "Earlier", 99
+            events.insert(2, dict(event="FSDJump", StarSystem="Origin", SystemAddress=1))
+            self.assertIsNone(read().verified_departure)
+            events.insert(3, dict(event="NavRoute"))
+            self.assertEqual(read().verified_departure.system, "Blest")
+            del events[2:4]
+            events[0].update(nodes[0])
+            status_path = path/"Status.json"
+            status = json.loads(status_path.read_text())
+            status_path.write_text(json.dumps(dict(status, Flags=FlagsInMainShip)))
+            self.assertIsNone(read().verified_departure)
+            events.append(dict(event="SupercruiseExit", BodyType="Star", BodyID=0, Body="Blest",
+                               StarSystem="Blest", SystemAddress=2))
+            self.assertTrue(read().dropped_at_primary)
+            self.assertIsNotNone(read().verified_departure)
+            events.append(dict(event="HullDamage", Health=0.98))
+            self.assertIsNone(read().verified_departure)
+            del events[-2:]
+            status_path.write_text(json.dumps(status))
+            nodes[-1]["SystemAddress"] = 4
+            nav.write_text(json.dumps(dict(Route=nodes)))
+            self.assertIsNone(read().verified_departure)
+            for key, value in (("SystemAddress", 5), ("StarSystem", "Other"), ("JumpType", "Supercruise")):
+                events[2] = dict(dict(event="StartJump", JumpType="Hyperspace", **nodes[1]), **{key:value})
+                self.assertEqual(read().last_star_class, "")
+
+    def test_cancel_jump_once_only_when_charge_still_present(self):
+        from EDAP_data import Flags2FsdHyperdriveCharging, FlagsFsdCharging, FlagsFsdJump
+        from unittest.mock import Mock, patch, call
+        idle = dict(Flags=FlagsInMainShip, Flags2=0, GuiFocus=0)
+        sc = dict(idle, Flags=FlagsInMainShip | FlagsFsdCharging)
+        hyper = dict(sc, Flags2=Flags2FsdHyperdriveCharging)
+        keys = Mock(keys=dict(SetSpeedZero=True, Supercruise=True, HyperSuperCombination=True))
+        with (patch.object(tla, "_find_game_window", return_value=(1, True)) as fg,
+              patch.object(tla, "_read_stable_json") as read, patch.object(tla.time, "sleep")):
+            for charge, key in ((sc, "Supercruise"), (hyper, "HyperSuperCombination")):
+                keys.reset_mock()
+                read.side_effect = [charge, charge, charge, idle]
+                self.assertTrue(tla.cancel_fsd_charge(keys=keys)["cancelled"])
+                self.assertEqual(keys.send.call_args_list, [call("SetSpeedZero", hold=0.1), call(key, hold=0.1)])
+            keys.reset_mock()
+            read.side_effect = [idle]
+            self.assertFalse(tla.cancel_fsd_charge(keys=keys)["cancelled"])
+            for seq in ([sc, idle], [dict(sc, Flags=sc["Flags"] | FlagsFsdJump)], [dict(sc, GuiFocus=5)]):
+                read.side_effect = seq
+                with self.assertRaises(LoopHalt):
+                    tla.cancel_fsd_charge(keys=keys)
+            fg.return_value = (1, False)
+            read.side_effect = [sc]
+            with self.assertRaises(LoopHalt):
+                tla.cancel_fsd_charge(keys=keys)
+            keys.send.assert_not_called()
+
+    def test_star_escape_cools_before_charge_and_tracks_first_frame(self):
+        from EDAP_data import FlagsFsdCharging
+        from unittest.mock import Mock, patch, call
+        route, source = self._make_route_and_dest()
+        snap = replace(tla.VirtualTradeLoopPorts(route).snapshot(), docked=False, dropped_at_primary=True,
+                       verified_departure=source)
+        port, ap = Mock(), Mock()
+        port.snapshot.return_value = snap
+        port.should_stop.return_value = (False, "")
+        port._capture_bgr.return_value = (None, 0)
+        port.journal_dir = Path(".")
+        idle = dict(Flags=FlagsInMainShip)
+        charging = dict(Flags=FlagsInMainShip | FlagsFsdCharging)
+        with (patch.object(tla, "_find_game_window", return_value=(1, True)),
+              patch.object(tla, "_read_stable_json", side_effect=[idle, idle, charging, charging]),
+              patch.object(tla, "read_live_game_snapshot", return_value=snap),
+              patch.object(tla.time, "sleep"),
+              patch.object(shr, "detect_escape_vector_reticle", return_value=(0.12,0))):
+            port._hold_axes_guarded.side_effect = LoopHalt("test_stop_after_first_correction")
+            with self.assertRaisesRegex(LoopHalt, "test_stop_after_first_correction"):
+                tla.LiveTradeLoopPorts._ensure_supercruise_for_station_approach(port, ap, star_escape=True)
+            self.assertEqual(ap.keys.send.call_args_list[:2], [
+                call("DeployHeatSink", hold=0.10), call("Supercruise", hold=0.10)])
+            self.assertIn("YawRightButton", port._hold_axes_guarded.call_args.args[1])
+
+    def test_free_space_roll_only_for_large_offsets(self):
+        axes = tla.space_alignment_axes(51.83, 31.06, 12, 6, 30, True, cap=0.45)
+        self.assertEqual(set(axes), {"PitchUpButton", "YawRightButton", "RollRightButton"})
+        self.assertLessEqual(max(axes.values()), 0.45)
+        for pit, yaw, bank in [(51, 31, False), (6, 4, True)]:
+            self.assertEqual(set(tla.space_alignment_axes(pit, yaw, 12, 6, 30, bank)),
+                             {"PitchUpButton", "YawRightButton"})
+
+    def test_no_full_throttle_bypass_inside_corona(self):
+        from unittest.mock import Mock, patch, call
+        from EDAP_data import FlagsScoopingFuel
+        route, _ = self._make_route_and_dest()
+        snap = tla.VirtualTradeLoopPorts(route).snapshot()
+        port, ap = Mock(), Mock()
+        status = {"Flags": FlagsInMainShip | FlagsSupercruise | FlagsScoopingFuel}
+        port._assert_safe_supercruise.return_value = status
+        port.journal_dir = Path(".")
+        with patch.object(tla, "_read_stable_json", return_value=status), patch.object(tla.time, "sleep"):
+            with self.assertRaisesRegex(LoopHalt, "still_scooping_before_bypass"):
+                tla.LiveTradeLoopPorts._bypass_obscured_jump_target(port, ap, snap, attempt=0, leg_seconds=18)
+        self.assertEqual(ap.keys.send.call_args_list, [call("SetSpeedZero", repeat=2)])
+
+    def test_empty_departure_scan_requires_clear_flag_and_no_attack(self):
+        from unittest.mock import Mock, patch
+        from types import SimpleNamespace
+        route, source = self._make_route_and_dest()
+        port = Mock()
+        base = replace(tla.VirtualTradeLoopPorts(route).snapshot(), docked=False, in_danger=True,
+                       verified_departure=source, cursor=dict(file="test"))
+        clear = replace(base, in_danger=False)
+        scan = SimpleNamespace(data=dict(event="Scanned", ScanType="Cargo"))
+        batch = SimpleNamespace(records=[scan], cursor=tla.Cursor("test"), capped=False, pending_line=False)
+        with patch.object(tla, "read_events", return_value=batch), patch.object(tla.time, "sleep"):
+            port.snapshot.side_effect = [base, clear, clear]
+            self.assertEqual(tla.LiveTradeLoopPorts.wait_departure_scan(port, base, Mock()), clear)
+            batch.records.append(SimpleNamespace(data=dict(event="UnderAttack")))
+            with self.assertRaises(LoopHalt):
+                tla.LiveTradeLoopPorts.wait_departure_scan(port, base, Mock())
+            port._ensure_ap.assert_not_called()
+
+    def test_restart_station_menu_only_cancels_verified_station_dialogs(self):
+        from unittest.mock import Mock, patch, call
+        import trade_loop_live_adapter as live
+        base = replace(live.VirtualTradeLoopPorts(self._make_route_and_dest()[0]).snapshot(), gui_focus=5)
+        restore = live.LiveTradeLoopPorts.restore_station_menu
+        with patch.object(live.time, "sleep"):
+            port, guard = Mock(), Mock()
+            port.snapshot.side_effect = [base, base, replace(base, gui_focus=0)]
+            self.assertEqual(restore(port, base, guard).gui_focus, 0)
+            self.assertEqual(port._ensure_ap().keys.send.call_args_list, [call("UI_Back")] * 2)
+            self.assertEqual(guard.call_count, 3)
+            for change in (dict(gui_focus=2), dict(balance=base.balance-1), dict(docked=False),
+                           dict(cargo_count=1), dict(in_danger=True), dict(market_id=None)):
+                port = Mock()
+                port.snapshot.return_value = replace(base, **change)
+                with self.assertRaises(LoopHalt):
+                    restore(port, base, guard)
+                port._ensure_ap().keys.send.assert_not_called()
+            port = Mock()
+            port.snapshot.return_value = base
+            with self.assertRaises(LoopHalt):
+                restore(port, base, Mock(side_effect=LoopHalt("game_foreground_lost")))
+            port._ensure_ap().keys.send.assert_not_called()
+            with self.assertRaises(LoopHalt):
+                restore(port, base, guard)
+            self.assertEqual(port._ensure_ap().keys.send.call_count, 4)
+
+    def test_same_pad_repeat_docking_uses_distinct_journal_records(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import trade_loop_live_adapter as live
+        from trade_snapshot_adapter import Cursor, Record
+
+        dest = self._make_route_and_dest()[0].outbound.destination
+        port = Mock()
+        port._capture_bgr.return_value = (None, 0)
+        ids = set()
+        for offset in (100, 200):
+            cursor = Cursor("Journal.test.log", offset, offset)
+            port.snapshot.return_value = SimpleNamespace(
+                ship_type="panthermkii", docked=True, market_id=dest.market_id,
+                cursor=live._cursor_dict(cursor))
+            req, grant, dock = [
+                Record(cursor.file, offset+i, offset+i, dict(
+                    event=event, StationName=dest.station, MarketID=dest.market_id, LandingPad=32))
+                for i, event in enumerate(("DockingRequested", "DockingGranted", "Docked"))
+            ]
+            batches = [SimpleNamespace(capped=False, pending_line=False,
+                        cursor=replace(cursor, offset=rec.offset+1), records=[rec])
+                       for rec in (req, grant)]
+            port._wait_journal_event.return_value = (dock, cursor)
+            with patch.object(live, "read_events", side_effect=batches), \
+                    patch.object(live.time, "sleep"), \
+                    patch.object(shr, "inspect_contacts_request", return_value={"verified": True}):
+                receipt = live.LiveTradeLoopPorts.request_docking_and_wait(port, dest, 60)
+            actual = (receipt.request_event_id, receipt.grant_event_id, receipt.docked_event_id)
+            self.assertEqual(actual, (req.identity, grant.identity, dock.identity))
+            ids.update(actual)
+        self.assertEqual(len(ids), 6)
 
     def test_autonomous_route_discovery_economic_math_and_fuel_feasibility(self):
         """Autonomous discovery compares candidate hourly rate & stock-sustainable horizon
@@ -3546,6 +3794,29 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
         s_d = _mk_station(5004, "Far Port", "Sys Far D", 9004, 190.0, 190.0, 150.0, [
             ("silver", 0, 92000, 0, 5000),
         ])
+
+        # live-20270101-045755: straight-line estimate said one hop, but the
+        # laden NavRoute went through both LFT 325 and LFT 300 (three hops).
+        from trade_loop_live_adapter import VirtualTradeLoopPorts
+        snap = replace(VirtualTradeLoopPorts(
+            parsed, cargo_capacity=1152, fuel_capacity=128, max_jump_range_ly=22.54,
+        ).snapshot(), unladen_mass=1632.6)
+        self.assertAlmostEqual(snap.laden_jump_range_ly, 12.63, places=2)
+        a = replace(s_a, x=-6.4375, y=-29.0625, z=-74.21875)
+        b = replace(s_b, x=-15.53125, y=-33.625, z=-56.46875)
+        via1 = replace(s_c, x=-15.28125, y=-25.59375, z=-68.28125, quotes={})
+        via2 = replace(s_d, x=-16.9375, y=-27.21875, z=-59.9375, quotes={})
+        def find_loops(stations):
+            return ard.discover_best_trade_loops(
+                stations, current_market_id=a.market_id, current_pair_market_ids=None,
+                cargo_capacity=1152, spendable_credits=100_000_000,
+                laden_jump_range_ly=snap.laden_jump_range_ly, fuel_capacity=128,
+                max_fuel_per_jump=8, min_fuel_tons=8, has_fuel_scoop=True,
+                current_cycle_profit=0, current_credits_per_hour=0, min_cycle_profit=2_000_000,
+            )
+        self.assertFalse(find_loops([a, b, via1, via2]))
+        midpoint = replace(via1, x=(a.x+b.x)/2, y=(a.y+b.y)/2, z=(a.z+b.z)/2)
+        self.assertEqual(find_loops([a, b, midpoint])[0].loop_hops_per_leg, 2)
 
         # Case A: Current route already earns 60M/cycle -> nearby 54M/cycle must NOT trigger switch
         dec_stay = ard.evaluate_route_switch(
@@ -3685,6 +3956,34 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
             self.assertGreater(ports.scoop_count, 0)
             self.assertGreater(res.gross_trade_profit, 40_000_000)
 
+        # Empty interrupted relocation must go directly to the new origin.
+        from unittest.mock import Mock
+        from trade_loop_engine import evaluate_preflight
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(Path(td), route_digest=route.digest)
+            ports = VirtualTradeLoopPorts(
+                route, station_markets={7001: new_c_q, 7002: new_d_q},
+                autonomous_stations=[st_c, st_d], has_fuel_scoop=True)
+            ports.docked = False
+            ports.system, ports.system_address = orig_b.system, orig_b.system_address
+            ports.station = ports.market_id = None
+            snapshot = ports.snapshot
+            ports.snapshot = lambda: replace(snapshot(), verified_departure=orig_b,
+                last_undocked_market_id=orig_b.market_id, destination_system_address=77001)
+            for change in (dict(verified_departure=None), dict(mass_locked=True), dict(overheating=True),
+                           dict(destination_system_address=None), dict(last_undocked_market_id=0),
+                           dict(foreground=False), dict(in_danger=True), dict(gui_focus=5)):
+                self.assertFalse(evaluate_preflight(route, replace(ports.snapshot(), **change))["ok"])
+            ports.plot_system_route = Mock(wraps=ports.plot_system_route)
+            ports.discover_better_route = Mock(wraps=ports.discover_better_route)
+            eng = TradeLoopEngine(route, store, ports)
+            res = eng.run()
+            self.assertEqual(res.status, "COMPLETED", res.reason)
+            self.assertEqual(ports.plot_system_route.call_args_list[0].args[0].market_id, 7001)
+            self.assertEqual(ports.discover_better_route.call_count, 1)
+            self.assertEqual(res.cycles_completed, 1)
+            self.assertEqual(len(eng._cycle_durations), 1)
+
         # 3. LiveTradeLoopPorts._scoop_fuel_at_star scoops to target % and aborts on overheating
         with tempfile.TemporaryDirectory() as td:
             jdir = Path(td)
@@ -3732,18 +4031,31 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
             self.assertEqual(len(cleared), 1)
             self.assertGreaterEqual(ticks[0], 2)
 
-            # Thermal guard: FlagsOverHeating aborts scoop immediately and pitches clear!
+            # Thermal guard: FlagsOverHeating halts fail-closed AND pitches clear of corona
+            # (with allow_overheating_escape=True) so the ship is never left stranded overheating inside the star!
             hot_st = {**sc_st, "Flags": FlagsInMainShip | FlagsSupercruise | FlagsScoopingFuel | FlagsOverHeating}
             (jdir / "Status.json").write_text(json.dumps(hot_st), encoding="utf-8")
             cleared.clear()
             tla._find_game_window = lambda: (1, True)
             tla.time.sleep = lambda _s: None
             try:
-                ok_hot = ports_live._scoop_fuel_at_star(mock_ap, star_class="K")
+                with self.assertRaisesRegex(LoopHalt, "fuel_scoop_overheating"):
+                    ports_live._scoop_fuel_at_star(mock_ap, star_class="K")
             finally:
                 tla._find_game_window, tla.time.sleep = orig_find, orig_sleep
-            self.assertFalse(ok_hot)
             self.assertEqual(len(cleared), 1)
+            self.assertTrue(cleared[0].get("allow_overheating_escape"))
+
+            # Non-thermal stop/focus loss still aborts cleanly with ZERO star-clearance inputs!
+            cleared.clear()
+            tla._find_game_window = lambda: (1, False)
+            tla.time.sleep = lambda _s: None
+            try:
+                with self.assertRaisesRegex(LoopHalt, "stopped_or_lost_focus_during_scoop"):
+                    ports_live._scoop_fuel_at_star(mock_ap, star_class="K")
+            finally:
+                tla._find_game_window, tla.time.sleep = orig_find, orig_sleep
+            self.assertEqual(len(cleared), 0)
 
     def test_sc_compass_align_nudges_off_90deg_rim_ambiguity(self):
         """Regression for live-20270101-034416: when the navpoint sits exactly on the 90-deg
@@ -3792,6 +4104,30 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
             self.assertTrue(state["nudged"])
             self.assertTrue(ok)
             self.assertFalse(occ)
+
+    def test_market_modal_dim_station_exact_retry(self):
+        img = np.zeros((1600, 2560, 3), dtype=np.uint8)
+        img[838:896, 695:1320] = (0, 120, 255)
+        for primary, alt, confidence, accepted in (
+            (0.74, "Schaeffer City", 0.96, True),
+            (0.74, "Schaeffer City", 0.89, False),
+            (0.74, "Schaeffer Cty", 0.99, False),
+            (0.95, "Schaeffer City", 0.99, False),
+        ):
+            def read(crops):
+                if len(crops) == 1:
+                    self.assertLess(primary, 0.80)
+                    return [shr.TextObs(alt, confidence)]
+                title = "chaeffer Cty" if primary < 0.80 else "Port Saint Maur"
+                return [shr.TextObs(title, primary)] + [
+                    shr.TextObs(t, 0.98) for t in ("Купить товар", "Защитные костюмы",
+                    "1152/1152", "529 920 КР.", "За единицу: 460 КР.", "184 124 123 КР.",
+                    "0/1152", "Купить")]
+            result = shr.inspect_market_modal(
+                img, read, ship_type="panthermkii", side="buy", expected_station="Schaeffer City",
+                expected_commodity_label="Защитные костюмы", expected_unit_price=460,
+                expected_balance=184124123, expected_cargo_count=0, cargo_capacity=1152)
+            self.assertEqual(result["verified"], accepted, result)
 
     def test_market_modal_qty_tight_fallback_and_corroborated_slash_recovery(self):
         """Regression for live-20270101-035445: Eurostile '/' in '77/77' misread as '77177'.
@@ -4366,6 +4702,41 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertFalse(json.loads(proc.stdout)["ok"])
+
+    def test_universal_fuel_scoop_limit_lookup_and_exit_game_cli_guards(self):
+        """Verify universal Fuel Scoop rate table (1E..8A) and fail-closed exit-game CLI guards."""
+        import contextlib
+        import io
+        import os as _os
+        from unittest.mock import patch
+        import edap_cli
+
+        self.assertEqual(tla._fuel_scoop_limit_kg_s(["int_fuelscoop_size4_class5"]), 343.0)
+        self.assertEqual(tla._fuel_scoop_limit_kg_s(["int_fuelscoop_size6_class5"]), 878.0)
+        self.assertEqual(tla._fuel_scoop_limit_kg_s(["int_fuelscoop_size8_class5"]), 1680.0)
+        self.assertEqual(tla._fuel_scoop_limit_kg_s(["int_fuelscoop_size1_class1"]), 18.0)
+        self.assertIsNone(tla._fuel_scoop_limit_kg_s(["int_cargorack_size6_class1"]))
+
+        # exit-game requires --yes
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = edap_cli.main(["exit-game", "--json"])
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+        # exit-game refuses if autopilot is active, and succeeds cleanly when game window already closed
+        with tempfile.TemporaryDirectory() as td:
+            act_file = Path(td) / ".active_run.json"
+            act_file.write_text(json.dumps({"pid": _os.getpid(), "run_id": "live-1", "run_dir": td}), encoding="utf-8")
+            res_busy = edap_cli.cmd_exit_game(active_file=act_file)
+            self.assertFalse(res_busy["ok"])
+            self.assertEqual(res_busy["error"], "stop_autopilot_first")
+
+            act_file.unlink()
+            with patch("trade_loop_live_adapter._find_game_window", return_value=(0, False)):
+                res_closed = edap_cli.cmd_exit_game(active_file=act_file)
+                self.assertTrue(res_closed["ok"])
+                self.assertTrue(res_closed["closed"])
 
 
 if __name__ == "__main__":
