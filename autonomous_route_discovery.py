@@ -510,6 +510,7 @@ def discover_best_trade_loops(
     cargo_capacity: int,
     spendable_credits: int,
     laden_jump_range_ly: float,
+    unladen_jump_range_ly: float | None = None,
     fuel_capacity: float,
     max_fuel_per_jump: float,
     min_fuel_tons: float,
@@ -532,6 +533,11 @@ def discover_best_trade_loops(
     jump_range = float(laden_jump_range_ly)
     if not math.isfinite(jump_range) or jump_range <= 0:
         return []
+    reloc_jump_range = jump_range
+    if unladen_jump_range_ly is not None:
+        ul = float(unladen_jump_range_ly)
+        if math.isfinite(ul) and ul > 0:
+            reloc_jump_range = max(jump_range, ul)
     eff_loop_ly = max(1.0, float(max_loop_leg_ly))
     cur_pair_key = (
         (min(current_pair_market_ids), max(current_pair_market_ids))
@@ -597,7 +603,7 @@ def discover_best_trade_loops(
             sust_cycles = _sustainable_cycles_for_plans(out_plan, ret_plan, horizon_cycles)
             same_origin = current_market_id is not None and first.market_id == current_market_id
             reloc_dist = 0.0 if same_origin else first.distance_ly
-            reloc_hops = 0 if (same_origin or reloc_dist < 0.01) else max(1, math.ceil(reloc_dist / jump_range))
+            reloc_hops = 0 if (same_origin or reloc_dist < 0.01) else max(1, math.ceil(reloc_dist / reloc_jump_range))
             if reloc_hops > max_relocation_hops:
                 continue
 
@@ -659,6 +665,7 @@ def evaluate_route_switch(
     cargo_capacity: int,
     spendable_credits: int,
     laden_jump_range_ly: float,
+    unladen_jump_range_ly: float | None = None,
     fuel_capacity: float,
     max_fuel_per_jump: float,
     min_fuel_tons: float,
@@ -687,6 +694,7 @@ def evaluate_route_switch(
         cargo_capacity=cargo_capacity,
         spendable_credits=spendable_credits,
         laden_jump_range_ly=laden_jump_range_ly,
+        unladen_jump_range_ly=unladen_jump_range_ly,
         fuel_capacity=fuel_capacity,
         max_fuel_per_jump=max_fuel_per_jump,
         min_fuel_tons=min_fuel_tons,

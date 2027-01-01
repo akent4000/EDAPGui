@@ -4738,6 +4738,43 @@ class TestSupercruiseFailClosedGuards(unittest.TestCase):
                 self.assertTrue(res_closed["ok"])
                 self.assertTrue(res_closed["closed"])
 
+    def test_empty_relocation_hops_use_unladen_jump_range_while_loop_uses_laden(self):
+        """Empty relocation flights use unladen_jump_range_ly (not laden_jump_range_ly),
+        while loaded A <-> B trade loop hops still use laden_jump_range_ly.
+        """
+        import time as _time
+        import autonomous_route_discovery as ard
+        from trade_loop_engine import MarketQuote
+
+        qa = {"gold": MarketQuote(8001, "St A", "gold", 4000, 3800, 5000, 0, {}, "Золото")}
+        qb = {"gold": MarketQuote(8002, "St B", "gold", 0, 30000, 0, 5000, {}, "Золото")}
+        # 60 ly from current system, 18 ly between A and B, with intermediate via star 10 ly from both
+        st_a = ard.SpanshStation(8001, "St A", "Sys A", 88001, 60.0, 0.0, 0.0, 60.0, 200.0, "Orbis Starport", False, True, _time.time(), ("Refuel",), qa)
+        st_b = ard.SpanshStation(8002, "St B", "Sys B", 88002, 78.0, 0.0, 0.0, 78.0, 200.0, "Coriolis Starport", False, True, _time.time(), ("Refuel",), qb)
+        st_via = ard.SpanshStation(8003, "Via", "Sys Via", 88003, 69.0, 0.0, 0.0, 69.0, 200.0, "Orbis Starport", False, True, _time.time(), ("Refuel",), {})
+
+        cands = ard.discover_best_trade_loops(
+            [st_a, st_b, st_via],
+            current_market_id=1001,
+            current_pair_market_ids=(1001, 1002),
+            cargo_capacity=1152,
+            spendable_credits=200_000_000,
+            laden_jump_range_ly=12.6,
+            unladen_jump_range_ly=22.5,
+            fuel_capacity=128.0,
+            max_fuel_per_jump=8.0,
+            min_fuel_tons=8.0,
+            has_fuel_scoop=True,
+            current_cycle_profit=10_000_000,
+            current_credits_per_hour=40_000_000.0,
+            min_cycle_profit=2_000_000,
+        )
+        self.assertEqual(len(cands), 1)
+        # Loaded A <-> B (18 ly / 12.6 ly laden) = 2 jumps per leg
+        self.assertEqual(cands[0].loop_hops_per_leg, 2)
+        # Empty relocation (60 ly / 22.5 ly unladen) = 3 jumps (instead of 5 with laden!)
+        self.assertEqual(cands[0].relocation_hops, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

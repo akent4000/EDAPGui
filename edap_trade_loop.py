@@ -308,6 +308,7 @@ def cmd_discover_routes(
         cargo_capacity=snap.cargo_capacity,
         spendable_credits=spendable,
         laden_jump_range_ly=snap.laden_jump_range_ly,
+        unladen_jump_range_ly=snap.max_jump_range_ly or None,
         fuel_capacity=snap.fuel_capacity,
         max_fuel_per_jump=snap.max_fuel_per_jump,
         min_fuel_tons=route.ship.min_fuel_tons,
