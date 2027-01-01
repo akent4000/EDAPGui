@@ -6,6 +6,19 @@ from math import isfinite, log, hypot
 from statistics import median
 from alignment_lab_candidate import Marker, Pulse, Decision
 
+def compute_situational_roll(pitch, yaw, behind=False):
+    """Choose roll sign (+1 RollRight, -1 RollLeft, 0 none) to bank a large lateral target
+    into the ship's faster pitch plane while staying strictly off in the fine center zone.
+    """
+    if not (isfinite(pitch) and isfinite(yaw)):
+        return 0
+    if abs(yaw) < 18.0:
+        return 0
+    if not behind and hypot(pitch, yaw) < 22.0:
+        return 0
+    return (1 if yaw > 0 else -1) if pitch >= -15.0 else (-1 if yaw > 0 else 1)
+
+
 class SmoothAlignmentLab:
     MAX_LEASE=.35
     MAX_FRAME_AGE=.25
@@ -17,9 +30,11 @@ class SmoothAlignmentLab:
     SETTLE_SPEED=2.0
     STABLE_SPEED=1.5
 
-    def __init__(self,max_bad_frames=12,enter=3.0,exit=2.2,calibration=None,prior_rates=None):
+    def __init__(self,max_bad_frames=12,enter=3.0,exit=2.2,calibration=None,prior_rates=None,enable_roll=False):
         if not (0.25 <= exit < enter <= 5):raise ValueError('bad tolerance')
         self.ENTER=float(enter);self.EXIT=float(exit)
+        self.enable_roll=bool(enable_roll)
+        self._roll_active=False
         self.max_bad_frames=max(3,min(20,int(max_bad_frames)))
         self.bad=self.stable=self.steps=0
         self.done=False
@@ -27,6 +42,8 @@ class SmoothAlignmentLab:
         self.active={}
         self.samples={}
         self.behind_axis=None
+        self._last_behind=None
+        self._behind_resets=0
         self.last_observed=None
         self.coast_until={}
         self.pending={}
@@ -103,6 +120,7 @@ class SmoothAlignmentLab:
             for axis in self.active:self._drop(axis,now)
         self.active={}
         if status=='abort':self.done=True
+        self._roll_active=False
         return Decision(status,source=source)
 
     def _invalid(self,reason,now=None):
@@ -161,7 +179,17 @@ class SmoothAlignmentLab:
             if disagreement<=15: chosen,source=target,'target'
             elif max(abs(nav.pitch),abs(nav.yaw))<=12:return self._invalid('compass_target_disagreement',now)
 
-        self.bad=0
+        if not (not nav.behind and max(abs(chosen.pitch),abs(chosen.yaw))<=self.ENTER and require_target and (source!='target' or max(abs(nav.pitch),abs(nav.yaw))>6 or disagreement>4)): self.bad=0
+        if self._last_behind is not None and nav.behind != self._last_behind:
+            for k in [k for k in self.samples if k[2] == nav.behind]:
+                self.samples.pop(k, None)
+            for k in [k for k in self.last_speed if k[2] == nav.behind]:
+                self.last_speed.pop(k, None)
+            if self._behind_resets < 6:
+                for k in [k for k in self.progress if k[2] == nav.behind]:
+                    self.progress.pop(k, None)
+                self._behind_resets += 1
+        self._last_behind = nav.behind
         velocity={a:self._motion((a,source,nav.behind),getattr(chosen,a),t) for a in ('pitch','yaw')}
         old_active=self.active
         near_complete=not nav.behind and max(abs(chosen.pitch),abs(chosen.yaw))<=self.ENTER
@@ -192,7 +220,7 @@ class SmoothAlignmentLab:
             sign=1 if err>0 else -1
             was_active=old_active.get(axis)
             continuous=self.run_start.get(axis)
-            if not nav.behind and speed is not None and was_active==sign and continuous is not None and t-continuous>=max(.25,self.tau[axis]*1.5) and self.last_speed[key][2]>=continuous and t<=self.lease_end.get(axis,0)+.015 and speed*sign<0:
+            if not nav.behind and not self._roll_active and speed is not None and was_active==sign and continuous is not None and t-continuous>=max(.25,self.tau[axis]*1.5) and self.last_speed[key][2]>=continuous and t<=self.lease_end.get(axis,0)+.015 and speed*sign<0:
                 self._learn_rate(axis,abs(speed))
             control_rate=self._control_rate(axis)
             near_limit=max(self.ENTER*2.7,min(self.NEAR,control_rate*(min(age,.20)+self.tau[axis]*1.25)+self.ENTER*1.8))
@@ -221,7 +249,7 @@ class SmoothAlignmentLab:
                 self.progress.pop(key,None)
                 if was_active is not None:self.coast_until[axis]=now+self._settle_delay(axis)
                 continue
-            if not nav.behind and speed is not None and was_active==sign and abs(speed)>self.rate[axis]*1.25:
+            if not nav.behind and not self._roll_active and speed is not None and was_active==sign and abs(speed)>self.rate[axis]*1.25:
                 self._learn_rate(axis,abs(speed))
                 control_rate=self._control_rate(axis)
             projected=abs(err)
@@ -239,8 +267,9 @@ class SmoothAlignmentLab:
             threshold=.10 if near else .25
             # Behind the ship, radial compass components can grow even while
             # the real total angular error shrinks. Track that total instead.
-            metric=hypot(chosen.pitch,chosen.yaw) if nav.behind else abs(err)
-            if previous is None or previous[0]!=sign or previous[1]-metric>=threshold:
+            use_total=bool(nav.behind or self._roll_active or (self.enable_roll and compute_situational_roll(chosen.pitch,chosen.yaw,nav.behind)))
+            metric=hypot(chosen.pitch,chosen.yaw) if use_total else abs(err)
+            if previous is None or previous[0]!=sign or previous[5]!=use_total or previous[1]-metric>=threshold:
                 best,stalls,held=metric,0,0.
             else:
                 best,stalls,held=previous[1],previous[2]+1,previous[3]
@@ -250,7 +279,7 @@ class SmoothAlignmentLab:
                     # after lease expiration. This is planned, not OS-confirmed, time.
                     held+=max(0.,min(now,self.lease_end.get(axis,now))-
                               max(previous[4],self.run_start.get(axis,now)))
-            self.progress[key]=(sign,best,stalls,held,now)
+            self.progress[key]=(sign,best,stalls,held,now,use_total)
             if (nav.behind and stalls>=3 and held>=1.8-1e-9) or (not nav.behind and stalls>=12):
                 return self._release('abort','no_progress',now)
             if nav.behind:
@@ -267,13 +296,31 @@ class SmoothAlignmentLab:
                 self.coast_until[axis]=now+duration+self._settle_delay(axis)
                 self.pending[axis]=(key,err,duration,now+duration)
             leases.append(Pulse(axis,sign,duration))
-        new_active={l.axis:l.sign for l in leases}
+        roll_added=False
+        if self.enable_roll and leases:
+            roll_sign=compute_situational_roll(chosen.pitch,chosen.yaw,nav.behind)
+            roll_dur=min(self.MAX_LEASE,self.MAX_FRAME_TO_EXPIRY-age)
+            if roll_sign and roll_dur>=.04:
+                leases.append(Pulse('roll',roll_sign,roll_dur))
+                roll_added=True
+            if nav.behind and roll_dur>=.04:
+                present={p.axis for p in leases}
+                if 'pitch' not in present:
+                    p_sign=1 if chosen.pitch>=-15.0 else -1
+                    leases.append(Pulse('pitch',p_sign,roll_dur))
+                elif 'yaw' not in present and abs(chosen.yaw)>=18.0:
+                    y_sign=1 if chosen.yaw>0 else -1
+                    leases.append(Pulse('yaw',y_sign,roll_dur))
+        self._roll_active=roll_added
+        new_active={l.axis:l.sign for l in leases if l.axis in ('pitch','yaw')}
         # A dropped far lease (including axis/source transitions) initiates coast.
         for axis in old_active:
             if axis not in new_active:self._drop(axis,now)
         for p in leases:
+            if p.axis not in ('pitch','yaw'):continue
             if old_active.get(p.axis)!=p.sign or now>self.lease_end.get(p.axis,-1)+.015:self.run_start[p.axis]=now
             self.release_at.pop(p.axis,None)
             self.lease_end[p.axis]=now+p.duration
         self.active=new_active
         return Decision('pulse' if leases else 'settle',tuple(leases),source)
+

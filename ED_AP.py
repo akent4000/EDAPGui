@@ -1807,6 +1807,7 @@ class EDAutopilot:
             return (data.get('Destination_System'), data.get('Destination_Body'),data.get('Destination_Name'))
         original=identity()
         self._rt_last_alignment=None
+        self._rt_last_abort=None
         self._rt_native_sca_handoff=False
         station_guard_failure=None
         release_probe=None  # telemetry only; never permits input
@@ -1912,7 +1913,8 @@ class EDAutopilot:
                     cache_path=Path(__file__).resolve().parent/'configs'/'alignment-calibration.json'
                     loaded_calibration=load_calibration(cache_path,profile)
                     self.ap_ckb('log',f'Realtime calibration: {"learned profile" if loaded_calibration else "ship defaults"}; prior={prior_rates}')
-        planner=SmoothAlignmentLab(max_bad_frames=12,enter=tolerance,exit=tolerance*.65,calibration=loaded_calibration,prior_rates=prior_rates) if smooth else (DualAlignmentLab if dual else AlignmentLab)(max_bad_frames=12)
+        enable_roll=bool(self.keys.keys.get('RollLeftButton') and self.keys.keys.get('RollRightButton'))
+        planner=SmoothAlignmentLab(max_bad_frames=12,enter=tolerance,exit=tolerance*.65,calibration=loaded_calibration,prior_rates=prior_rates,enable_roll=enable_roll) if smooth else (DualAlignmentLab if dual else AlignmentLab)(max_bad_frames=12)
         leased=KeyLeases(self.keys,context_ok if local_station else lambda: bool(h and win32gui.GetForegroundWindow()==h and self.fsd_assist_enabled)) if smooth else None
         manager=LeaseWatchdog(leased) if smooth else nullcontext()
         self.ap_ckb('log','Realtime alignment start (bounded pulses)')
@@ -2032,6 +2034,7 @@ class EDAutopilot:
                         self._rt_last_alignment=(clock.monotonic(),original,n,t)
                         return True
                     if d.status=='abort':
+                        self._rt_last_abort=(clock.monotonic(),d.source,n,t)
                         self.ap_ckb('log',f'Realtime alignment aborted: {d.source}')
                         return finish_station('planner abort: '+d.source,leased) if local_station else False
                     if d.status=='hold' and planner.bad in (1,6):

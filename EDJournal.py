@@ -411,27 +411,36 @@ class EDJournal:
                 #     {"Name": "$economy_Refinery;", "Name_Localised": "Refinery", "Proportion": 0.200000}],
                 #  "DistFromStarLS": 6.950547, "LandingPads": {"Small": 6, "Medium": 12, "Large": 7}}
                 self.ship['status'] = 'in_station'
-                self.ship['location'] = log['StarSystem']
-                self.ship['cur_star_system'] = log['StarSystem']
-                self.ship['cur_station'] = log['StationName']
-                self.ship['cur_station_type'] = log['StationType']
-                self.ship['StationServices'] = log['StationServices']
-                self.ship['exp_station_type'] = check_station_type(log['StationType'], log['StationName'], self.ship['StationServices'])
-                self.ship['MarketID'] = log['MarketID']
+                self.ship['location'] = log.get('StarSystem')
+                self.ship['cur_star_system'] = log.get('StarSystem', '')
+                station_name = log.get('StationName', '')
+                station_type = log.get('StationType', '')
+                self.ship['cur_station'] = station_name
+                self.ship['cur_station_type'] = station_type
+                self.ship['StationServices'] = log.get('StationServices', [])
+                self.ship['exp_station_type'] = (
+                    check_station_type(station_type, station_name, self.ship['StationServices'])
+                    if station_type
+                    else StationType.Unknown
+                )
+                self.ship['MarketID'] = log.get('MarketID')
 
                 # parse location
             elif log_event == 'Location':
-                self.ship['location'] = log['StarSystem']
-                self.ship['cur_star_system'] = log['StarSystem']
-                self.ship['cur_station'] = log['StationName']
-                self.ship['cur_station_type'] = log['StationType']
-                if 'StationServices' in log:
-                    self.ship['StationServices'] = log['StationServices']
-                else:
-                    self.ship['StationServices'] = []
-                self.ship['exp_station_type'] = check_station_type(log['StationType'], log['StationName'], self.ship['StationServices'])
-                self.ship['MarketID'] = log['MarketID']
-                if log['Docked'] == True:
+                self.ship['location'] = log.get('StarSystem')
+                self.ship['cur_star_system'] = log.get('StarSystem', '')
+                station_name = log.get('StationName', '')
+                station_type = log.get('StationType', '')
+                self.ship['cur_station'] = station_name
+                self.ship['cur_station_type'] = station_type
+                self.ship['StationServices'] = log.get('StationServices', [])
+                self.ship['exp_station_type'] = (
+                    check_station_type(station_type, station_name, self.ship['StationServices'])
+                    if station_type
+                    else StationType.Unknown
+                )
+                self.ship['MarketID'] = log.get('MarketID')
+                if log.get('Docked') is True:
                     self.ship['status'] = 'in_station'
 
             elif log_event == 'Interdicted':
@@ -515,13 +524,19 @@ class EDJournal:
                 self.ship['jumps_remains'] = 0
 
             elif log_event == 'CarrierJump':
-                self.ship['location'] = log['StarSystem']
-                self.ship['cur_star_system'] = log['StarSystem']
-                self.ship['cur_station'] = log['StationName']
-                self.ship['cur_station_type'] = log['StationType']
-                self.ship['StationServices'] = log['StationServices']
-                self.ship['exp_station_type'] = check_station_type(log['StationType'], log['StationName'], self.ship['StationServices'])
-                self.ship['MarketID'] = log['MarketID']
+                self.ship['location'] = log.get('StarSystem')
+                self.ship['cur_star_system'] = log.get('StarSystem', '')
+                station_name = log.get('StationName', '')
+                station_type = log.get('StationType', '')
+                self.ship['cur_station'] = station_name
+                self.ship['cur_station_type'] = station_type
+                self.ship['StationServices'] = log.get('StationServices', [])
+                self.ship['exp_station_type'] = (
+                    check_station_type(station_type, station_name, self.ship['StationServices'])
+                    if station_type
+                    else StationType.Unknown
+                )
+                self.ship['MarketID'] = log.get('MarketID')
 
             elif log_event == 'ColonisationConstructionDepot':
                 # {"timestamp": "2025-06-24T02:20:26Z", "event": "ColonisationConstructionDepot",

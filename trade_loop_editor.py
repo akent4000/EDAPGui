@@ -271,8 +271,6 @@ class ScenarioEditorApp:
         self._market_items_cache: list[dict] = []
 
         master.title("Редактор сценариев — EDAPGui (Две системы)")
-        master.geometry("1120x740")
-        master.minsize(980, 650)
 
         self._init_vars()
         self._build_ui()
@@ -283,6 +281,16 @@ class ScenarioEditorApp:
         else:
             self._load_dict(example_route_dict())
             self._update_validation()
+
+        master.update_idletasks()
+        sw = max(960, int(master.winfo_screenwidth() or 1920))
+        sh = max(680, int(master.winfo_screenheight() or 1080))
+        req_w = int(master.winfo_reqwidth()) + 32
+        req_h = int(master.winfo_reqheight()) + 24
+        win_w = min(int(sw * 0.94), max(req_w, 1180))
+        win_h = min(int(sh * 0.90), max(req_h, 780))
+        master.geometry(f"{win_w}x{win_h}")
+        master.minsize(min(win_w, max(req_w, 980)), min(win_h, max(req_h, 660)))
 
     def _init_vars(self):
         tk = self.tk
@@ -322,6 +330,29 @@ class ScenarioEditorApp:
         self.v_ret_sell = tk.StringVar()
         self.v_ret_minp = tk.StringVar(value="300")
 
+        # Dynamic multi-commodity trade
+        self.v_dyn_enabled = tk.BooleanVar(value=False)
+        self.v_dyn_min_cycle = tk.StringVar(value="2000000")
+        self.v_dyn_max_items = tk.StringVar(value="6")
+        self.v_dyn_cache_ttl = tk.StringVar(value="3600")
+        self.v_dyn_allow_empty = tk.BooleanVar(value=True)
+
+        # Autonomous Spansh route discovery & relocation
+        self.v_auto_enabled = tk.BooleanVar(value=False)
+        self.v_auto_radius = tk.StringVar(value="80.0")
+        self.v_auto_max_ls = tk.StringVar(value="2500")
+        self.v_auto_leg_ly = tk.StringVar(value="35.0")
+        self.v_auto_horizon = tk.StringVar(value="3")
+        self.v_auto_net_gain = tk.StringVar(value="10000000")
+        self.v_auto_ratio = tk.StringVar(value="1.25")
+        self.v_auto_max_hops = tk.StringVar(value="12")
+
+        # Star Fuel Scoop
+        self.v_scoop_enabled = tk.BooleanVar(value=True)
+        self.v_scoop_below = tk.StringVar(value="75.0")
+        self.v_scoop_target = tk.StringVar(value="98.0")
+        self.v_scoop_max_s = tk.StringVar(value="75.0")
+
         # Ship
         self.v_ship_type = tk.StringVar(value="auto")
         self.v_cap_auto = tk.BooleanVar(value=True)
@@ -354,6 +385,7 @@ class ScenarioEditorApp:
         self.v_stop_hull = tk.BooleanVar(value=True)
         self.v_stop_heat = tk.BooleanVar(value=True)
         self.v_allow_occ = tk.BooleanVar(value=False)
+        self.v_allow_planet_escape = tk.BooleanVar(value=False)
         self.v_req_hud = tk.BooleanVar(value=True)
         self.v_dry_run = tk.BooleanVar(value=False)
 
@@ -565,6 +597,56 @@ class ScenarioEditorApp:
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
 
+        dyn = ttk.LabelFrame(
+            parent,
+            text="Автоподбор товаров (перенастройка по рынкам A ↔ B и добор 1-й, 2-й, 3-й товар)",
+            padding=8,
+        )
+        dyn.pack(fill=tk.X, pady=(6, 2))
+        ttk.Checkbutton(
+            dyn,
+            text="Автоматически подбирать самые выгодные товары (единственное ограничение — мин. прибыль за круг)",
+            variable=self.v_dyn_enabled,
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=2)
+        ttk.Label(dyn, text="Мин. прибыль за круг (Cr):").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(dyn, textvariable=self.v_dyn_min_cycle, width=16).grid(row=1, column=1, sticky="w", padx=(6, 16), pady=3)
+        ttk.Label(dyn, text="Макс. товаров на плечо (добор):").grid(row=1, column=2, sticky="w", pady=3)
+        ttk.Entry(dyn, textvariable=self.v_dyn_max_items, width=6).grid(row=1, column=3, sticky="w", padx=6, pady=3)
+        ttk.Label(dyn, text="Свежесть кэша рынков (сек):").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(dyn, textvariable=self.v_dyn_cache_ttl, width=10).grid(row=2, column=1, sticky="w", padx=6, pady=3)
+        ttk.Checkbutton(
+            dyn,
+            text="Разрешить порожнее плечо, если полный круг >= мин. прибыли",
+            variable=self.v_dyn_allow_empty,
+        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=2)
+
+        auto_box = ttk.LabelFrame(
+            parent,
+            text="Автономный режим (поиск более выгодного маршрута через Spansh и автоперелёт)",
+            padding=8,
+        )
+        auto_box.pack(fill=tk.X, pady=(6, 2))
+        ttk.Checkbutton(
+            auto_box,
+            text="Перелетать на более выгодный орбитальный маршрут (если выгода > потери на перелёт или текущий маршрут иссяк)",
+            variable=self.v_auto_enabled,
+        ).grid(row=0, column=0, columnspan=6, sticky="w", pady=2)
+        ttk.Label(auto_box, text="Радиус поиска (св.л.):").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(auto_box, textvariable=self.v_auto_radius, width=8).grid(row=1, column=1, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(auto_box, text="Макс. до станции (св.с):").grid(row=1, column=2, sticky="w", pady=3)
+        ttk.Entry(auto_box, textvariable=self.v_auto_max_ls, width=8).grid(row=1, column=3, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(auto_box, text="Макс. плечо круга (св.л.):").grid(row=1, column=4, sticky="w", pady=3)
+        ttk.Entry(auto_box, textvariable=self.v_auto_leg_ly, width=8).grid(row=1, column=5, sticky="w", padx=4, pady=3)
+        ttk.Label(auto_box, text="Мин. чистая выгода перелёта (Cr):").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(auto_box, textvariable=self.v_auto_net_gain, width=14).grid(row=2, column=1, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(auto_box, text="Мин. кратность Cr/ч:").grid(row=2, column=2, sticky="w", pady=3)
+        ttk.Entry(auto_box, textvariable=self.v_auto_ratio, width=8).grid(row=2, column=3, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(auto_box, text="Горизонт (кругов) / Макс. прыжков:").grid(row=2, column=4, sticky="w", pady=3)
+        hm_row = ttk.Frame(auto_box)
+        hm_row.grid(row=2, column=5, sticky="w", padx=4)
+        ttk.Entry(hm_row, textvariable=self.v_auto_horizon, width=4).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(hm_row, textvariable=self.v_auto_max_hops, width=4).pack(side=tk.LEFT)
+
     def _build_tab_ship(self, parent):
         tk, ttk = self.tk, self.ttk
         box = ttk.LabelFrame(parent, text="Универсальный профиль корабля", padding=10)
@@ -593,6 +675,20 @@ class ScenarioEditorApp:
         mods.grid(row=3, column=0, columnspan=3, sticky="w", pady=4)
         ttk.Checkbutton(mods, text="Требовать ADC (автостыковка и автозапуск)", variable=self.v_req_adc).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(mods, text="Требовать SCA (суперкруиз-ассист)", variable=self.v_req_sca).pack(side=tk.LEFT)
+
+        scoop_box = ttk.LabelFrame(parent, text="Дозаправка у звёзд (Fuel Scoop — включается автоматически при наличии модуля)", padding=8)
+        scoop_box.pack(fill=tk.X, pady=(6, 0))
+        ttk.Checkbutton(
+            scoop_box,
+            text="Включить авто-дозаправку у звёзд классов O/B/A/F/G/K/M (с защитой от перегрева)",
+            variable=self.v_scoop_enabled,
+        ).grid(row=0, column=0, columnspan=6, sticky="w", pady=2)
+        ttk.Label(scoop_box, text="Заправляться если бак < (%):").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(scoop_box, textvariable=self.v_scoop_below, width=8).grid(row=1, column=1, sticky="w", padx=(4, 14), pady=3)
+        ttk.Label(scoop_box, text="Заправлять до (%):").grid(row=1, column=2, sticky="w", pady=3)
+        ttk.Entry(scoop_box, textvariable=self.v_scoop_target, width=8).grid(row=1, column=3, sticky="w", padx=(4, 14), pady=3)
+        ttk.Label(scoop_box, text="Макс. время у звезды (сек):").grid(row=1, column=4, sticky="w", pady=3)
+        ttk.Entry(scoop_box, textvariable=self.v_scoop_max_s, width=8).grid(row=1, column=5, sticky="w", padx=4, pady=3)
 
         adv = ttk.LabelFrame(parent, text="Опциональная строгая привязка экземпляра (оставьте пустым для универсальности)", padding=10)
         adv.pack(fill=tk.X, pady=8)
@@ -642,6 +738,7 @@ class ScenarioEditorApp:
             ("Останавливаться при перегреве (HeatWarning)", self.v_stop_heat),
             ("Требовать откалиброванный HUD перед вылетом", self.v_req_hud),
             ("Разрешить обход перекрытия планетой (эксп.)", self.v_allow_occ),
+            ("Разрешить выход с орбиты планеты в SC (высота >= 5 км)", self.v_allow_planet_escape),
             ("Режим Dry-Run (только предполётная проверка)", self.v_dry_run),
         ]
         for i, (lbl, var) in enumerate(checks, start=1):
@@ -732,8 +829,50 @@ class ScenarioEditorApp:
                 "stop_on_hull_drop": bool(self.v_stop_hull.get()),
                 "stop_on_heat_warning": bool(self.v_stop_heat.get()),
                 "allow_occlusion_bypass": bool(self.v_allow_occ.get()),
+                "allow_planetary_escape": bool(self.v_allow_planet_escape.get()),
                 "require_calibrated_hud": bool(self.v_req_hud.get()),
                 "dry_run": bool(self.v_dry_run.get()),
+            },
+            **(
+                {
+                    "dynamic_trade": {
+                        "enabled": True,
+                        "min_cycle_profit": _parse_int_req(self.v_dyn_min_cycle.get(), "Мин. прибыль за круг"),
+                        "min_leg_profit_per_ton": 1,
+                        "max_commodities_per_leg": _parse_int_req(self.v_dyn_max_items.get(), "Макс. товаров на плечо"),
+                        "allow_empty_leg_if_cycle_profitable": bool(self.v_dyn_allow_empty.get()),
+                        "market_cache_max_age_s": _parse_int_req(self.v_dyn_cache_ttl.get(), "Свежесть кэша рынков"),
+                    }
+                }
+                if self.v_dyn_enabled.get()
+                else {}
+            ),
+            **(
+                {
+                    "autonomous": {
+                        "enabled": True,
+                        "search_radius_ly": _parse_float_req(self.v_auto_radius.get(), "Радиус поиска"),
+                        "max_arrival_ls": _parse_int_req(self.v_auto_max_ls.get(), "Макс. до станции"),
+                        "max_loop_leg_ly": _parse_float_req(self.v_auto_leg_ly.get(), "Макс. плечо круга"),
+                        "max_market_age_hours": 12.0,
+                        "allow_planetary": False,
+                        "allow_carriers": False,
+                        "horizon_cycles": _parse_int_req(self.v_auto_horizon.get(), "Горизонт кругов"),
+                        "min_switch_net_gain": _parse_int_req(self.v_auto_net_gain.get(), "Мин. выгода перелёта"),
+                        "min_switch_ratio": _parse_float_req(self.v_auto_ratio.get(), "Мин. кратность Cr/ч"),
+                        "check_every_cycles": 1,
+                        "blacklist_cooldown_s": 7200,
+                        "max_relocation_hops": _parse_int_req(self.v_auto_max_hops.get(), "Макс. прыжков перелёта"),
+                    }
+                }
+                if self.v_auto_enabled.get()
+                else {}
+            ),
+            "fuel_scoop": {
+                "enabled": bool(self.v_scoop_enabled.get()),
+                "scoop_below_pct": _parse_float_req(self.v_scoop_below.get(), "Порог заправки %"),
+                "scoop_target_pct": _parse_float_req(self.v_scoop_target.get(), "Цель заправки %"),
+                "max_scoop_seconds": _parse_float_req(self.v_scoop_max_s.get(), "Макс. время заправки"),
             },
         }
 
@@ -812,8 +951,32 @@ class ScenarioEditorApp:
         self.v_stop_hull.set(bool(sf.get("stop_on_hull_drop", True)))
         self.v_stop_heat.set(bool(sf.get("stop_on_heat_warning", True)))
         self.v_allow_occ.set(bool(sf.get("allow_occlusion_bypass", False)))
+        self.v_allow_planet_escape.set(bool(sf.get("allow_planetary_escape", False)))
         self.v_req_hud.set(bool(sf.get("require_calibrated_hud", True)))
         self.v_dry_run.set(bool(sf.get("dry_run", False)))
+
+        dt = d.get("dynamic_trade") or {}
+        self.v_dyn_enabled.set(bool(dt.get("enabled", False)))
+        self.v_dyn_min_cycle.set(str(dt.get("min_cycle_profit", 2000000)))
+        self.v_dyn_max_items.set(str(dt.get("max_commodities_per_leg", 6)))
+        self.v_dyn_cache_ttl.set(str(dt.get("market_cache_max_age_s", 3600)))
+        self.v_dyn_allow_empty.set(bool(dt.get("allow_empty_leg_if_cycle_profitable", True)))
+
+        au = d.get("autonomous") or {}
+        self.v_auto_enabled.set(bool(au.get("enabled", False)))
+        self.v_auto_radius.set(str(au.get("search_radius_ly", 80.0)))
+        self.v_auto_max_ls.set(str(au.get("max_arrival_ls", 2500)))
+        self.v_auto_leg_ly.set(str(au.get("max_loop_leg_ly", 35.0)))
+        self.v_auto_horizon.set(str(au.get("horizon_cycles", 3)))
+        self.v_auto_net_gain.set(str(au.get("min_switch_net_gain", 10000000)))
+        self.v_auto_ratio.set(str(au.get("min_switch_ratio", 1.25)))
+        self.v_auto_max_hops.set(str(au.get("max_relocation_hops", 12)))
+
+        fs = d.get("fuel_scoop") or {}
+        self.v_scoop_enabled.set(bool(fs.get("enabled", True)))
+        self.v_scoop_below.set(str(fs.get("scoop_below_pct", 75.0)))
+        self.v_scoop_target.set(str(fs.get("scoop_target_pct", 98.0)))
+        self.v_scoop_max_s.set(str(fs.get("max_scoop_seconds", 75.0)))
 
     def _update_validation(self) -> bool:
         ship_key = (self.v_ship_type.get().strip() or "auto").casefold()

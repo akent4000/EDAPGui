@@ -264,15 +264,26 @@ class EDKeys:
         logger.info(f'Latest keybindings file:{latest_bindings}')
         return latest_bindings
 
+    def _emit_key_event(self, action: str, binding: str, key_name: str, hold=None, repeat: int = 1) -> None:
+        cb = getattr(self, "on_key_event", None)
+        if cb is not None:
+            try:
+                cb(action, binding, key_name, hold, repeat)
+            except Exception:
+                pass
+
     def send_key(self, type, key):
         # Focus Elite window if configured
         if self.activate_window:
             set_focus_elite_window()
             sleep(0.05)
 
+        key_name = self.reversed_dict.get(key, str(key))
         if type == 'Up':
             ReleaseKey(key)
+            self._emit_key_event("up", f"Scan({key})", key_name, None, 1)
         else:
+            self._emit_key_event("down", f"Scan({key})", key_name, None, 1)
             PressKey(key)
 
     def send(self, key_binding, hold=None, repeat=1, repeat_delay=None, state=None):
@@ -305,6 +316,8 @@ class EDKeys:
                 sleep(0.05)
 
             if state is None or state == 1:
+                if i == 0:
+                    self._emit_key_event("down" if state == 1 else "tap_down", key_binding, key_name, hold, repeat)
                 for mod in key['mods']:
                     PressKey(mod)
                     sleep(self.key_mod_delay)
@@ -328,6 +341,8 @@ class EDKeys:
                 for mod in key['mods']:
                     sleep(self.key_mod_delay)
                     ReleaseKey(mod)
+                if state == 0 or i + 1 == repeat:
+                    self._emit_key_event("up" if state == 0 else "tap_up", key_binding, key_name, hold, repeat)
 
             if repeat_delay:
                 sleep(repeat_delay)
@@ -353,6 +368,7 @@ class EDKeys:
             ReleaseKey(binding['key'])
             for mod in binding['mods']:
                 ReleaseKey(mod)
+        self._emit_key_event("release_all", "", "", None, 1)
 
     def get_collisions(self, key_name: str) -> list[str]:
         """ Get key name collisions (keys used for more than one binding).

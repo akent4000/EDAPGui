@@ -36,7 +36,7 @@ class KeyLeases:
         with self.lock:
             if self.closed or not self.guard():
                 self.close();return False
-            if getattr(self.keys,'activate_window',True) or len(pulses)>2 or len({p.axis for p in pulses})!=len(pulses):
+            if getattr(self.keys,'activate_window',True) or len(pulses)>3 or len({p.axis for p in pulses})!=len(pulses):
                 self.close();return False
             plan={};codes=set()
             for p in pulses:

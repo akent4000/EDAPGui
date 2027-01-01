@@ -369,7 +369,10 @@ class OCR:
 
         # PaddleOCR has difficulty detecting spaces, so strip out spaces for the compare
         text_ns = text.replace(' ', '').upper()
-        ocr_textlist_ns = str(ocr_textlist).replace(' ', '').upper()
+        if isinstance(ocr_textlist, (list, tuple)):
+            ocr_textlist_ns = ''.join(str(x) for x in ocr_textlist).replace(' ', '').upper()
+        else:
+            ocr_textlist_ns = str(ocr_textlist).replace(' ', '').upper()
 
         if text_ns in ocr_textlist_ns:
             logger.debug(f"Found '{text}' text in item text '{str(ocr_textlist)}'.")

@@ -190,4 +190,136 @@ class SmoothTests(unittest.TestCase):
         self.assertGreater(a.rate['yaw'],20.)
         self.assertLess(t,10.)
 
+    def test_compass_rim_behind_flicker_does_not_false_abort(self):
+        # Reproduces live-20261231-191137: smooth left turn across 90-deg compass rim where
+        # YOLO briefly flips behind=True->False (-115 -> -65 deg), drops out, returns behind=True
+        # (-101 -> -94 deg), then legitimately crosses into behind=False (-88 deg -> 0).
+        a=SmoothAlignmentLab(enter=1.0,exit=.65,prior_rates={'pitch':16.,'yaw':10.})
+        seq=[
+            (0.0, Marker(23.0,-124.0,.90,True)),
+            (0.35, Marker(21.0,-118.0,.85,True)),
+            (0.70, Marker(19.5,-114.9,.94,True)),
+            (1.05, Marker(10.7,-65.0,.75,False)),
+            (1.40, Marker(11.6,-69.3,.75,False)),
+            (1.75, None),
+            (2.10, None),
+            (2.45, Marker(18.5,-99.5,.79,True)),
+            (2.80, Marker(19.5,-101.0,.85,True)),
+            (3.15, Marker(18.5,-97.5,.79,True)),
+            (3.50, Marker(19.0,-94.3,.79,True)),
+            (3.85, Marker(17.7,-88.2,.79,False)),
+            (4.20, Marker(16.0,-84.0,.82,False)),
+            (4.55, Marker(14.0,-79.0,.85,False)),
+            (4.90, Marker(12.0,-74.0,.88,False)),
+        ]
+        for t,m in seq:
+            d=a.step(m,age=.06,observed_at=t)
+            self.assertNotEqual(d.status,'abort',f'false abort at t={t}: {d}')
+        self.assertLess(a.rate['yaw'],20.)
+
+    def test_situational_roll_and_three_axis_pulses(self):
+        from alignment_hold_adapter import KeyLeases
+        from alignment_lab_candidate import Pulse
+        from smooth_alignment_candidate import compute_situational_roll
+
+        # Four quadrants + near-center deadband
+        self.assertEqual(compute_situational_roll(20.0, 45.0, False), 1)
+        self.assertEqual(compute_situational_roll(20.0, -45.0, False), -1)
+        self.assertEqual(compute_situational_roll(-25.0, 45.0, False), -1)
+        self.assertEqual(compute_situational_roll(-25.0, -45.0, False), 1)
+        self.assertEqual(compute_situational_roll(8.0, 12.0, False), 0)
+        self.assertEqual(compute_situational_roll(5.0, 15.0, False), 0)
+
+        # Far lateral target -> simultaneous Pitch + Yaw + Roll
+        a = SmoothAlignmentLab(enter=1.0, exit=.65, enable_roll=True)
+        d_far = a.step(Marker(25.0, 45.0, .95, False), age=.08, observed_at=0.0)
+        self.assertEqual(d_far.status, 'pulse')
+        axes_far = {p.axis: p.sign for p in d_far.pulses}
+        self.assertEqual(axes_far, {'pitch': 1, 'yaw': 1, 'roll': 1})
+
+        # Behind target -> simultaneous Pitch + Yaw + Roll (not slow single-axis yaw)
+        a2 = SmoothAlignmentLab(enter=1.0, exit=.65, enable_roll=True)
+        d_beh = a2.step(Marker(20.0, 120.0, .95, True), age=.08, observed_at=0.0)
+        self.assertEqual(d_beh.status, 'pulse')
+        axes_beh = {p.axis: p.sign for p in d_beh.pulses}
+        self.assertEqual(axes_beh, {'pitch': 1, 'yaw': 1, 'roll': 1})
+
+        # Fine near-center target -> roll disabled, pure Pitch + Yaw
+        a3 = SmoothAlignmentLab(enter=1.0, exit=.65, enable_roll=True)
+        d_near = a3.step(Marker(6.0, 5.0, .95, False), age=.08, observed_at=0.0)
+        self.assertEqual(d_near.status, 'pulse')
+        self.assertNotIn('roll', {p.axis for p in d_near.pulses})
+
+        # KeyLeases supports simultaneous 3-axis Pitch + Yaw + Roll holds & clean release
+        class _FakeKeys:
+            activate_window = False
+            keys = {
+                'PitchUpButton': {'key': 62, 'mods': []},
+                'PitchDownButton': {'key': 63, 'mods': []},
+                'YawRightButton': {'key': 32, 'mods': []},
+                'YawLeftButton': {'key': 30, 'mods': []},
+                'RollRightButton': {'key': 61, 'mods': []},
+                'RollLeftButton': {'key': 60, 'mods': []},
+            }
+            def __init__(self):
+                self.events = []
+            def send(self, name, **kw):
+                self.events.append((name, kw.get('state')))
+
+        fk = _FakeKeys()
+        now = [0.0]
+        kl = KeyLeases(fk, lambda: True, clock=lambda: now[0])
+        ok = kl.update([Pulse('pitch', 1, .20), Pulse('yaw', 1, .20), Pulse('roll', 1, .20)])
+        self.assertTrue(ok)
+        self.assertEqual(set(kl.held.keys()), {'PitchUpButton', 'YawRightButton', 'RollRightButton'})
+        kl.close()
+        self.assertEqual(kl.held, {})
+        released = {k for k, st in fk.events if st == 0}
+        self.assertEqual(released, {'PitchUpButton', 'YawRightButton', 'RollRightButton'})
+
+    def test_situational_roll_tracks_total_angular_progress_without_false_no_progress(self):
+        """Regression for live-20270101-012755: while rolling a far lateral target into the pitch plane,
+        pitch grows while yaw and total hypot(pitch, yaw) shrink rapidly — must NOT falsely abort with
+        no_progress and must NOT corrupt pure yaw rate calibration with roll rotation speed.
+        """
+        a = SmoothAlignmentLab(enter=1.0, exit=.65, prior_rates={'pitch': 10.0, 'yaw': 6.0}, enable_roll=True)
+        # 16 steps where pitch grows 15 -> 30 while yaw shrinks -74 -> -34 (total angle shrinks 75.5 -> 45.3 deg)
+        for i in range(16):
+            pitch = 15.0 + i * 1.0
+            yaw = -74.0 + i * 2.6
+            d = a.step(Marker(pitch, yaw, .90, False), age=.08, observed_at=i * 0.25)
+            self.assertNotEqual(d.status, 'abort', f'false abort at step {i}: {d}')
+            self.assertEqual(d.status, 'pulse')
+        # Pure yaw rate must not be inflated to bogus 50+ deg/s by coupled roll motion
+        self.assertLess(a.rate['yaw'], 15.0)
+
+        # Genuinely frozen target during roll still aborts with no_progress
+        a_stuck = SmoothAlignmentLab(enter=1.0, exit=.65, enable_roll=True)
+        aborted = None
+        for i in range(20):
+            d = a_stuck.step(Marker(20.0, -60.0, .90, False), age=.08, observed_at=i * 0.25)
+            if d.status == 'abort':
+                aborted = d.source
+                break
+        self.assertEqual(aborted, 'no_progress')
+
+    def test_unconfirmed_forward_target_aborts_at_max_bad_frames_instead_of_infinite_loop(self):
+        """Regression for live-20270101-022600: when compass is dead-center on a planet-occluded
+        jump target (weak/missing dashed HUD reticle), self.bad must increment to max_bad_frames
+        and abort with unconfirmed_forward_target instead of resetting to 0 forever.
+        """
+        a = SmoothAlignmentLab(max_bad_frames=12, enter=3.0, exit=2.2)
+        for i in range(11):
+            weak_tgt = Marker(0.2, 0.9, 0.49, False) if i % 2 else None
+            d = a.step(Marker(0.6, -0.6, 0.90, False), weak_tgt, age=.05, observed_at=i * 0.16, require_target=True)
+            self.assertEqual(d.status, 'hold')
+            self.assertEqual(d.source, 'unconfirmed_forward_target')
+            self.assertEqual(a.bad, i + 1)
+        d_last = a.step(Marker(0.6, -0.6, 0.90, False), None, age=.05, observed_at=11 * 0.16, require_target=True)
+        self.assertEqual(d_last.status, 'abort')
+        self.assertEqual(d_last.source, 'unconfirmed_forward_target')
+
 if __name__=='__main__':unittest.main()
+
+
+

@@ -72,7 +72,14 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(min(0.20, 0.015 * (2 ** attempt)))
     finally:
         try:
             tmp.unlink()

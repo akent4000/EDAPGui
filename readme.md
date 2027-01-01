@@ -1,6 +1,51 @@
-# Development fork
+# EDAPGui — Autonomous Two-System Trade Loop Fork
 
-See [fork status and offline validation](FORK-README.md) for experimental additions and limitations. The upstream README follows.
+This fork of [SumZer0-git/EDAPGui](https://github.com/SumZer0-git/EDAPGui) adds a fail-closed, universal **Autonomous Two-System Trade Loop** with both **GUI** and **standalone zero-Tkinter CLI** launchers, **Spansh autonomous route discovery**, **dynamic multi-commodity trading**, **star Fuel Scooping**, **3-axis alignment & occlusion bypass**, and **segmented MP4 session recording**.
+
+> **Documentation:**
+> - Russian user guide (step-by-step): [TWO-SYSTEM-TRADE-LOOP-RU.md](TWO-SYSTEM-TRADE-LOOP-RU.md)
+> - Agent & developer engineering guide: [AGENTS.md](AGENTS.md)
+> - Archive diagnostics: [EDAP-ARCHIVE-DIAGNOSTICS.md](EDAP-ARCHIVE-DIAGNOSTICS.md)
+> - Changelog: [ChangeLog.md](ChangeLog.md)
+> - Historical design/research notes: `docs/archive/`
+
+## Key Capabilities (Trade Loop Suite)
+
+- **Standalone CLI (`Start-EDAPCli.cmd` / `edap_cli.py`)** — zero-Tkinter interactive terminal menu + scriptable subcommands (`status`, `preflight`, `validate`, `simulate`, `discover`, `config show/set`, `runs`, `videos`, `reconcile`, `calibrate`, `run`) with `--json` output and graceful `Ctrl+C` / `End` stop.
+- **GUI Launcher & Visual Scenario Editor (`Start-EDAPTradeLoop.cmd` / `Start-EDAPScenarioEditor.cmd`)** — visual editing of stations, dynamic trade, autonomous Spansh settings, Fuel Scoop thresholds, and safety limits.
+- **Dynamic Multi-Commodity Trading & Market Cache** — automatically buys the top-N most profitable legal non-rare commodities per leg using live `Market.json` and TTL-checked market snapshots, inside a single uninterrupted Commodities Market session with OCR row self-correction.
+- **Autonomous Route Discovery (Spansh)** — scans nearby orbital large-pad stations, evaluates net gain after relocation opportunity cost, verifies live prices on arrival, and auto-blacklists stale EDDN pairs on cooldown.
+- **Star Fuel Scooping (`KGBFOAM`)** — automatic scooping after hyperspace jumps when tank falls below threshold, with overheating, exclusion-zone, and stall guards.
+- **Planetary Escape, 3-Axis Steering & Occlusion Bypass** — automated takeoff from planetary ports with horizon-roll leveling, simultaneous `Pitch + Yaw + Roll` steering, star-clearance recovery, and early planet/star occlusion bypass in Supercruise and hyperspace jumps.
+- **Fail-Closed Verification & Crash-Safe Checkpoints** — PaddleOCR (`cyrillic_PP-OCRv5_mobile_rec`) + `rapidfuzz` Top-1 + Margin label verification, tight-crop 2× re-OCR fallbacks, arithmetic total corroboration, and at-most-once `CheckpointStore` action tokens.
+- **Segmented Video Recording (`trade_loop_recorder.py`)** — opt-in 4 FPS MP4 recording with live keypress HUD overlay (`keys.log`), **15-minute segments** (~180–200 MB each), **20 GiB** automatic oldest-file cleanup, **10 GiB** minimum free-space stop, **automatic protection of the last 2 segments on autopilot error**, and **continuous numbering** across resumed sessions.
+
+## Quick Start (CLI & GUI)
+
+```powershell
+# Interactive zero-GUI CLI menu
+.\Start-EDAPCli.cmd
+
+# Direct CLI commands
+.\Start-EDAPCli.cmd status
+.\Start-EDAPCli.cmd preflight
+.\Start-EDAPCli.cmd discover
+.\Start-EDAPCli.cmd config show
+.\Start-EDAPCli.cmd runs --limit 10
+.\Start-EDAPCli.cmd videos
+.\Start-EDAPCli.cmd run --cycles 1 --record-video --yes
+
+# GUI launcher / visual scenario editor
+.\Start-EDAPTradeLoop.cmd
+.\Start-EDAPScenarioEditor.cmd
+
+# Offline verification suite (131 tests, zero live input)
+.\venv\Scripts\python.exe -B -m unittest -q test_smooth_alignment_candidate test_behind_progress_holdtime test_trade_loop_system test_trade_loop_editor test_edap_archive_diagnostics
+```
+
+---
+
+## Upstream EDAPGui Documentation
 
 See [ChangeLog](/ChangeLog.md) for latest updates.<br>
 IMPORTANT: 

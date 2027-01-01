@@ -1,3 +1,13 @@
+# 01/01/2027 — Autonomous Trade Loop, CLI & Segmented Video Recorder
+- Added standalone zero-Tkinter CLI (`edap_cli.py`, `Start-EDAPCli.cmd`) with interactive menu, direct subcommands (`status`, `preflight`, `validate`, `simulate`, `discover`, `config show/set`, `runs`, `videos`, `reconcile`, `calibrate`, `run`), `--json` output, and graceful `Ctrl+C` stop.
+- Upgraded `trade_loop_recorder.py` to segmented MP4 recording: 15-minute fragments (~180–200 MB), automatic oldest-file pruning above 20 GiB, automatic stop below 10 GiB free disk space, last-2-segment protection on autopilot errors (`error_preserved_videos.json`), and continuous segment numbering across resumes.
+- Added Autonomous Mode (`autonomous_route_discovery.py`) powered by Spansh live station search with relocation opportunity-cost switch logic, live `Market.json` verification, and persistent cooldown blacklist.
+- Added Star Fuel Scooping (`KGBFOAM`) in `trade_loop_live_adapter.py` with overheating, exclusion-zone, and stall guards, plus scoop-aware multi-hop fuel checks in `trade_loop_engine.py`.
+- Added dynamic multi-commodity trading (`dynamic_trade`), TTL market cache (`configs/market_snapshots.json`), single-session market trading with OCR row self-correction, tight-crop 2× re-OCR fallbacks (`item`, `unit`, `qty`, `cargo`), arithmetic-corroborated qty slash recovery, and fail-closed dropped-submit retry.
+- Added planetary surface takeoff with horizon-roll leveling, simultaneous 3-axis steering (`Pitch + Yaw + Roll`) with roll-safe progress tracking, early 5-strip planet/star occlusion detection & bypass (SC + hyperspace), 90° compass-rim ambiguity nudge, and mailslot autolaunch banner guards.
+- Added Windows `os.replace` retry for `CheckpointStore`, fixed `EDJournal.py` optional `StationName` handling, and prevented partial resumed cycles from inflating autonomous `Cr/h` estimates.
+- Cleaned repository root (archived historical candidate notes to `docs/archive/`, updated `.gitignore`, added `AGENTS.md`, refreshed `readme.md` and `TWO-SYSTEM-TRADE-LOOP-RU.md`).
+
 # 12/19/2026 v1.9.4
 - Added Copperhead.
 - Added Anaconda Mk II.

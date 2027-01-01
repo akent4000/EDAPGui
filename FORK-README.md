@@ -1,31 +1,25 @@
-# EDAPGui development fork
+# EDAPGui Development Fork
 
-This is an experimental fork of [SumZer0-git/EDAPGui](https://github.com/SumZer0-git/EDAPGui), based on eaff732. Upstream license and attribution are preserved (MIT).
+This is an experimental fork of [SumZer0-git/EDAPGui](https://github.com/SumZer0-git/EDAPGui), based on `eaff732`. Upstream license and attribution are preserved (MIT).
 
-## Development status
+## Current Status
 
-- Integrated: local CLI and GUI bridge; real-time HUD detection and bounded alignment; one-leg jump verification; stricter snapshot reading and release diagnostics.
-- Experimental/offline: route and mixed-cargo planning, state-machine orchestration, station services, trade verification, bounded recovery and motion watchdog. These modules are not yet a complete unattended trading executor.
-- This is not a production-ready release. Some local game-specific recognition profiles and fixtures must be independently calibrated; no profile is trusted by default. Game automation may violate game rules; check the current Frontier terms before live use.
+- **Integrated & live-verified**:
+  - Universal fail-closed **Autonomous Two-System Trade Loop** (`trade_loop_config.py`, `trade_loop_store.py`, `trade_loop_engine.py`, `trade_loop_live_adapter.py`) with GUI launcher (`Start-EDAPTradeLoop.cmd`), visual scenario editor (`Start-EDAPScenarioEditor.cmd`), and standalone zero-Tkinter CLI (`Start-EDAPCli.cmd` / `edap_cli.py`).
+  - Dynamic multi-commodity trading (`dynamic_trade`), TTL market snapshot cache, single-session Commodities Market trading with OCR row self-correction, and fail-closed `rapidfuzz` + PaddleOCR verification (`ship_hud_runtime.py`).
+  - Autonomous Spansh route discovery & relocation (`autonomous_route_discovery.py`) and star Fuel Scooping (`KGBFOAM`) with thermal/exclusion/stall guards.
+  - Planetary takeoff with horizon-roll leveling, simultaneous 3-axis steering (`Pitch + Yaw + Roll`), and star/planet occlusion bypass.
+  - Segmented MP4 session recorder (`trade_loop_recorder.py`): 15-minute fragments, 20 GiB rolling auto-pruning, 10 GiB free-space stop, last-2-segment protection on autopilot errors, and continuous numbering.
+  - Agent self-healing CLI workflow (`inspect-run --extract-frames`, `stop`, `test`, `run --ndjson`, documented in `AGENTS.md`).
+- **Disclaimer**: Game automation may violate game rules; check the current Frontier terms before live use. Local HUD profiles should be verified on your own resolution and setup (`Start-EDAPCli.cmd calibrate`).
 
-## Offline validation
+## Offline Validation
 
-The public checkout intentionally omits private gameplay captures, journal records, operator-specific HUD calibration, credentials, local configuration and fixture-dependent tests. Source for recognition and diagnostics is included, but exact local replay benchmarks cannot be reproduced without separately collected and reviewed game-only fixtures. Example HUD profile configuration is empty and grants no input authority. The Type-6 example ship identity is a placeholder rather than the original operator's ship identity.
+The public checkout intentionally omits private gameplay captures, journal records, local market caches, credentials, and personal route configurations.
 
-Use Python 3.12 on Windows with the upstream requirements and ONNX Runtime installed. The development environment used ONNX Runtime 1.32.0, NumPy 2.2.6, OpenCV 4.13.0.92, MSS 10.2.0 and Pillow 12.2.0. The dependency list has not been independently minimized.
-
-From the repository root:
+From the repository root (using Python 3.11+ with project dependencies):
 ```powershell
-python -B run_offline_tests.py
+python -B -m unittest -q test_smooth_alignment_candidate test_behind_progress_holdtime test_trade_loop_system test_trade_loop_editor test_edap_archive_diagnostics
 ```
 
-The runner uses fake inputs / synthetic data rather than launching the game. A skipped recorded-frame test is intentional.
-
-## Next steps
-
-1. Confirm cancellation releases and zero-throttle cleanup, without issuing input to another application.
-2. Handle transient snapshot write races without acting on stale or conflicting state.
-3. Unite verified vehicle-game stages into a local state-machine executor; reconcile receipts before moving or trading.
-4. Benchmark HUD and market OCR on exact reviewed frames; assess native code only if profiling demonstrates a bottleneck.
-
-Changes will be published incrementally after offline tests and separate live verification where applicable. No account data or personal recordings should be committed.
+See [readme.md](readme.md), [TWO-SYSTEM-TRADE-LOOP-RU.md](TWO-SYSTEM-TRADE-LOOP-RU.md), and [AGENTS.md](AGENTS.md) for full usage and architecture documentation.

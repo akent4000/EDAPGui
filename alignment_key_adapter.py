@@ -1,10 +1,10 @@
 """Bounded simultaneous keyboard pulses for the Elite Dangerous game adapter."""
 import time
 
-KEYS={('pitch',1):'PitchUpButton',('pitch',-1):'PitchDownButton',('yaw',1):'YawRightButton',('yaw',-1):'YawLeftButton'}
+KEYS={('pitch',1):'PitchUpButton',('pitch',-1):'PitchDownButton',('yaw',1):'YawRightButton',('yaw',-1):'YawLeftButton',('roll',1):'RollRightButton',('roll',-1):'RollLeftButton'}
 
 def apply_pulses(keys,pulses,context_ok,monotonic=time.monotonic,sleep=time.sleep):
-    if not pulses or len(pulses)>2 or len({p.axis for p in pulses})!=len(pulses):
+    if not pulses or len(pulses)>3 or len({p.axis for p in pulses})!=len(pulses):
         return False
     if getattr(keys,'activate_window',True):return False
     plan=[]; seen=set()

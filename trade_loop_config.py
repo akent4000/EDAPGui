@@ -186,8 +186,44 @@ class SafetySpec:
     stop_on_hull_drop: bool = True
     stop_on_heat_warning: bool = True
     allow_occlusion_bypass: bool = False
+    allow_planetary_escape: bool = False
     require_calibrated_hud: bool = True
     dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class DynamicTradeSpec:
+    enabled: bool = False
+    min_cycle_profit: int = 1_000_000
+    min_leg_profit_per_ton: int = 1
+    max_commodities_per_leg: int = 3
+    allow_empty_leg_if_cycle_profitable: bool = True
+    market_cache_max_age_s: int = 3_600
+
+
+@dataclass(frozen=True)
+class AutonomousSpec:
+    enabled: bool = False
+    search_radius_ly: float = 80.0
+    max_arrival_ls: int = 2_500
+    max_loop_leg_ly: float = 35.0
+    max_market_age_hours: float = 12.0
+    allow_planetary: bool = False
+    allow_carriers: bool = False
+    horizon_cycles: int = 3
+    min_switch_net_gain: int = 10_000_000
+    min_switch_ratio: float = 1.25
+    check_every_cycles: int = 1
+    blacklist_cooldown_s: int = 7_200
+    max_relocation_hops: int = 12
+
+
+@dataclass(frozen=True)
+class FuelScoopSpec:
+    enabled: bool = True
+    scoop_below_pct: float = 75.0
+    scoop_target_pct: float = 98.0
+    max_scoop_seconds: float = 75.0
 
 
 @dataclass(frozen=True)
@@ -200,6 +236,9 @@ class TradeLoopRoute:
     limits: LoopLimits
     safety: SafetySpec
     digest: str
+    dynamic_trade: DynamicTradeSpec = DynamicTradeSpec()
+    autonomous: AutonomousSpec = AutonomousSpec()
+    fuel_scoop: FuelScoopSpec = FuelScoopSpec()
 
     def leg(self, index: int) -> TradeLeg:
         return self.outbound if index == 0 else self.return_leg
@@ -277,7 +316,10 @@ def _parse_leg(d: dict, name: str, cargo_capacity: int | None) -> TradeLeg:
 
 def parse_route_json(raw: str) -> TradeLoopRoute:
     root = _strict_loads(raw)
-    allowed_root = {"schema_version", "route_name", "ship", "outbound", "return_leg", "limits", "safety"}
+    allowed_root = {
+        "schema_version", "route_name", "ship", "outbound", "return_leg",
+        "limits", "safety", "dynamic_trade", "autonomous", "fuel_scoop",
+    }
     extra_root = set(root) - allowed_root
     _need(not extra_root, f"unknown root config fields: {sorted(extra_root)}")
     version = _req_str(root, "schema_version", max_len=64)
@@ -368,6 +410,7 @@ def parse_route_json(raw: str) -> TradeLoopRoute:
         "stop_on_hull_drop",
         "stop_on_heat_warning",
         "allow_occlusion_bypass",
+        "allow_planetary_escape",
         "require_calibrated_hud",
         "dry_run",
     }
@@ -379,9 +422,92 @@ def parse_route_json(raw: str) -> TradeLoopRoute:
         stop_on_hull_drop=_req_bool(saf_d, "stop_on_hull_drop", True),
         stop_on_heat_warning=_req_bool(saf_d, "stop_on_heat_warning", True),
         allow_occlusion_bypass=_req_bool(saf_d, "allow_occlusion_bypass", False),
+        allow_planetary_escape=_req_bool(saf_d, "allow_planetary_escape", False),
         require_calibrated_hud=_req_bool(saf_d, "require_calibrated_hud", True),
         dry_run=_req_bool(saf_d, "dry_run", False),
     )
+
+    dyn_d = root.get("dynamic_trade")
+    if dyn_d is None:
+        dynamic_trade = DynamicTradeSpec()
+    else:
+        _need(isinstance(dyn_d, dict), "invalid dynamic_trade section")
+        allowed_dyn = {
+            "enabled",
+            "min_cycle_profit",
+            "min_leg_profit_per_ton",
+            "max_commodities_per_leg",
+            "allow_empty_leg_if_cycle_profitable",
+            "market_cache_max_age_s",
+        }
+        _need(not (set(dyn_d) - allowed_dyn), f"unknown dynamic_trade fields: {sorted(set(dyn_d) - allowed_dyn)}")
+        dynamic_trade = DynamicTradeSpec(
+            enabled=_req_bool(dyn_d, "enabled", False),
+            min_cycle_profit=_req_int(dyn_d, "min_cycle_profit", 0, 10**12) if "min_cycle_profit" in dyn_d else 1_000_000,
+            min_leg_profit_per_ton=_req_int(dyn_d, "min_leg_profit_per_ton", 1, 10**9) if "min_leg_profit_per_ton" in dyn_d else 1,
+            max_commodities_per_leg=_req_int(dyn_d, "max_commodities_per_leg", 1, 10) if "max_commodities_per_leg" in dyn_d else 3,
+            allow_empty_leg_if_cycle_profitable=_req_bool(dyn_d, "allow_empty_leg_if_cycle_profitable", True),
+            market_cache_max_age_s=_req_int(dyn_d, "market_cache_max_age_s", 60, 86_400) if "market_cache_max_age_s" in dyn_d else 3_600,
+        )
+
+    auto_d = root.get("autonomous")
+    if auto_d is None:
+        autonomous = AutonomousSpec()
+    else:
+        _need(isinstance(auto_d, dict), "invalid autonomous section")
+        allowed_auto = {
+            "enabled",
+            "search_radius_ly",
+            "max_arrival_ls",
+            "max_loop_leg_ly",
+            "max_market_age_hours",
+            "allow_planetary",
+            "allow_carriers",
+            "horizon_cycles",
+            "min_switch_net_gain",
+            "min_switch_ratio",
+            "check_every_cycles",
+            "blacklist_cooldown_s",
+            "max_relocation_hops",
+        }
+        _need(not (set(auto_d) - allowed_auto), f"unknown autonomous fields: {sorted(set(auto_d) - allowed_auto)}")
+        autonomous = AutonomousSpec(
+            enabled=_req_bool(auto_d, "enabled", False),
+            search_radius_ly=_req_num(auto_d, "search_radius_ly", 10.0, 300.0) if "search_radius_ly" in auto_d else 80.0,
+            max_arrival_ls=_req_int(auto_d, "max_arrival_ls", 50, 100_000) if "max_arrival_ls" in auto_d else 2_500,
+            max_loop_leg_ly=_req_num(auto_d, "max_loop_leg_ly", 5.0, 120.0) if "max_loop_leg_ly" in auto_d else 35.0,
+            max_market_age_hours=_req_num(auto_d, "max_market_age_hours", 0.5, 168.0) if "max_market_age_hours" in auto_d else 12.0,
+            allow_planetary=_req_bool(auto_d, "allow_planetary", False),
+            allow_carriers=_req_bool(auto_d, "allow_carriers", False),
+            horizon_cycles=_req_int(auto_d, "horizon_cycles", 1, 20) if "horizon_cycles" in auto_d else 3,
+            min_switch_net_gain=_req_int(auto_d, "min_switch_net_gain", 0, 10**12) if "min_switch_net_gain" in auto_d else 10_000_000,
+            min_switch_ratio=_req_num(auto_d, "min_switch_ratio", 1.0, 10.0) if "min_switch_ratio" in auto_d else 1.25,
+            check_every_cycles=_req_int(auto_d, "check_every_cycles", 1, 50) if "check_every_cycles" in auto_d else 1,
+            blacklist_cooldown_s=_req_int(auto_d, "blacklist_cooldown_s", 60, 86_400) if "blacklist_cooldown_s" in auto_d else 7_200,
+            max_relocation_hops=_req_int(auto_d, "max_relocation_hops", 1, 30) if "max_relocation_hops" in auto_d else 12,
+        )
+
+    scoop_d = root.get("fuel_scoop")
+    if scoop_d is None:
+        fuel_scoop = FuelScoopSpec()
+    else:
+        _need(isinstance(scoop_d, dict), "invalid fuel_scoop section")
+        allowed_scoop = {
+            "enabled",
+            "scoop_below_pct",
+            "scoop_target_pct",
+            "max_scoop_seconds",
+        }
+        _need(not (set(scoop_d) - allowed_scoop), f"unknown fuel_scoop fields: {sorted(set(scoop_d) - allowed_scoop)}")
+        s_below = _req_num(scoop_d, "scoop_below_pct", 10.0, 99.0) if "scoop_below_pct" in scoop_d else 75.0
+        s_target = _req_num(scoop_d, "scoop_target_pct", 20.0, 100.0) if "scoop_target_pct" in scoop_d else 98.0
+        _need(s_target > s_below, f"fuel_scoop.scoop_target_pct ({s_target}) must exceed scoop_below_pct ({s_below})")
+        fuel_scoop = FuelScoopSpec(
+            enabled=_req_bool(scoop_d, "enabled", True),
+            scoop_below_pct=s_below,
+            scoop_target_pct=s_target,
+            max_scoop_seconds=_req_num(scoop_d, "max_scoop_seconds", 10.0, 300.0) if "max_scoop_seconds" in scoop_d else 75.0,
+        )
 
     canonical = {
         "schema_version": version,
@@ -392,6 +518,12 @@ def parse_route_json(raw: str) -> TradeLoopRoute:
         "limits": asdict(limits),
         "safety": asdict(safety),
     }
+    if dyn_d is not None:
+        canonical["dynamic_trade"] = asdict(dynamic_trade)
+    if auto_d is not None:
+        canonical["autonomous"] = asdict(autonomous)
+    if scoop_d is not None:
+        canonical["fuel_scoop"] = asdict(fuel_scoop)
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -404,6 +536,9 @@ def parse_route_json(raw: str) -> TradeLoopRoute:
         limits=limits,
         safety=safety,
         digest=digest,
+        dynamic_trade=dynamic_trade,
+        autonomous=autonomous,
+        fuel_scoop=fuel_scoop,
     )
 
 
@@ -442,6 +577,9 @@ def route_to_dict(route: TradeLoopRoute) -> dict:
         },
         "limits": asdict(route.limits),
         "safety": asdict(route.safety),
+        **({"dynamic_trade": asdict(route.dynamic_trade)} if route.dynamic_trade.enabled or route.dynamic_trade != DynamicTradeSpec() else {}),
+        **({"autonomous": asdict(route.autonomous)} if route.autonomous.enabled or route.autonomous != AutonomousSpec() else {}),
+        **({"fuel_scoop": asdict(route.fuel_scoop)} if route.fuel_scoop != FuelScoopSpec() else {}),
     }
 
 
@@ -530,6 +668,7 @@ def example_route_dict() -> dict:
             "stop_on_hull_drop": True,
             "stop_on_heat_warning": True,
             "allow_occlusion_bypass": False,
+            "allow_planetary_escape": False,
             "require_calibrated_hud": True,
             "dry_run": False,
         },
